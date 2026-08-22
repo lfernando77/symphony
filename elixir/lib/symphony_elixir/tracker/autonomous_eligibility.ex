@@ -10,6 +10,22 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
 
   alias SymphonyElixir.Tracker.Issue
 
+  @spec enforced?(map()) :: boolean()
+  def enforced?(tracker_settings) when is_map(tracker_settings) do
+    normalize(Map.get(tracker_settings, :kind)) == "linear" and
+      label_present?(Map.get(tracker_settings, :required_labels), Map.get(tracker_settings, :agent_eligible_label))
+  end
+
+  def enforced?(_tracker_settings), do: false
+
+  @spec dispatchable?(Issue.t(), map()) :: boolean()
+  def dispatchable?(%Issue{} = issue, tracker_settings) when is_map(tracker_settings) do
+    Issue.routable?(issue, Map.get(tracker_settings, :required_labels, [])) and
+      (not enforced?(tracker_settings) or allowed?(issue, tracker_settings))
+  end
+
+  def dispatchable?(_issue, _tracker_settings), do: false
+
   @spec allowed?(Issue.t(), map()) :: boolean()
   def allowed?(%Issue{} = issue, tracker_settings) when is_map(tracker_settings) do
     with true <- state_allowed?(issue.state, Map.get(tracker_settings, :active_states)),

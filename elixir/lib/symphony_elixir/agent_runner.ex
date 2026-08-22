@@ -6,7 +6,7 @@ defmodule SymphonyElixir.AgentRunner do
   require Logger
   alias SymphonyElixir.Codex.AppServer
   alias SymphonyElixir.{Config, PromptBuilder, Tracker, Workspace}
-  alias SymphonyElixir.Tracker.Issue
+  alias SymphonyElixir.Tracker.{AutonomousEligibility, Issue}
 
   @type worker_host :: String.t() | nil
 
@@ -38,6 +38,16 @@ defmodule SymphonyElixir.AgentRunner do
   defp run_on_worker_host(issue, codex_update_recipient, opts, worker_host) do
     Logger.info("Starting worker attempt for #{issue_context(issue)} worker_host=#{worker_host_for_log(worker_host)}")
 
+    case dispatchable?(issue) do
+      false ->
+        {:error, :ineligible_for_autonomous_dispatch}
+
+      true ->
+        run_eligible_worker(issue, codex_update_recipient, opts, worker_host)
+    end
+  end
+
+  defp run_eligible_worker(issue, codex_update_recipient, opts, worker_host) do
     case Workspace.create_for_issue(issue, worker_host) do
       {:ok, workspace} ->
         send_worker_runtime_info(codex_update_recipient, issue, worker_host, workspace)
@@ -53,6 +63,13 @@ defmodule SymphonyElixir.AgentRunner do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  defp dispatchable?(%Issue{} = issue) do
+    tracker_settings = Config.settings!().tracker
+
+    not AutonomousEligibility.enforced?(tracker_settings) or
+      AutonomousEligibility.dispatchable?(issue, tracker_settings)
   end
 
   defp codex_message_handler(recipient, issue) do
@@ -182,7 +199,7 @@ defmodule SymphonyElixir.AgentRunner do
   defp active_issue_state?(_state_name), do: false
 
   defp issue_routable?(%Issue{} = issue) do
-    Issue.routable?(issue, Config.settings!().tracker.required_labels)
+    AutonomousEligibility.dispatchable?(issue, Config.settings!().tracker)
   end
 
   defp selected_worker_host(nil, []), do: nil

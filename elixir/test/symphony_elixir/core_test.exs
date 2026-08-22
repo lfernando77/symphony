@@ -953,6 +953,125 @@ defmodule SymphonyElixir.CoreTest do
     refute Map.has_key?(updated_state.retry_attempts, issue_id)
   end
 
+  test "authoritative dispatch gate rejects an Agent Eligible R3 issue before a worker can start" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "linear",
+      tracker_project_slug: "development-automation-725d5477b053",
+      tracker_team_id: "team-nembra",
+      tracker_required_labels: ["Agent Eligible"],
+      tracker_active_states: ["Ready"],
+      max_concurrent_agents: 1
+    )
+
+    issue = %Issue{
+      id: "r3-dispatch-blocked",
+      identifier: "NEM-R3",
+      title: "R3 must never dispatch",
+      state: "Ready",
+      labels: ["Agent Eligible", "R3 — Sensitive", "None"],
+      project_slug: "development-automation-725d5477b053",
+      team_id: "team-nembra",
+      dispatchable: true
+    }
+
+    state = %Orchestrator.State{
+      max_concurrent_agents: 1,
+      running: %{},
+      claimed: MapSet.new(),
+      blocked: %{}
+    }
+
+    refute Orchestrator.should_dispatch_issue_for_test(issue, state)
+  end
+
+  test "retry revalidation drops an issue that became ineligible after failure" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "linear",
+      tracker_project_slug: "development-automation-725d5477b053",
+      tracker_team_id: "team-nembra",
+      tracker_required_labels: ["Agent Eligible"],
+      tracker_active_states: ["Ready"],
+      max_concurrent_agents: 1
+    )
+
+    issue_id = "retry-became-r3"
+
+    stale_issue = %Issue{
+      id: issue_id,
+      identifier: "NEM-R3-RETRY",
+      title: "Retry becomes ineligible",
+      state: "Ready",
+      labels: ["Agent Eligible", "R2 — Bounded Development", "None"],
+      project_slug: "development-automation-725d5477b053",
+      team_id: "team-nembra",
+      dispatchable: true
+    }
+
+    ineligible_issue = %{
+      stale_issue
+      | labels: ["Agent Eligible", "R3 — Sensitive", "None"]
+    }
+
+    assert {:skip, ^ineligible_issue} =
+             Orchestrator.revalidate_issue_for_dispatch_for_test(stale_issue, fn [^issue_id] ->
+               {:ok, [ineligible_issue]}
+             end)
+
+    state = %Orchestrator.State{
+      claimed: MapSet.new([issue_id]),
+      retry_attempts: %{issue_id => %{attempt: 1, timer_ref: nil}}
+    }
+
+    updated_state =
+      Orchestrator.handle_retry_issue_lookup_for_test(
+        ineligible_issue,
+        state,
+        issue_id,
+        1,
+        %{identifier: ineligible_issue.identifier, error: "agent exited"}
+      )
+
+    refute MapSet.member?(updated_state.claimed, issue_id)
+    refute Map.has_key?(updated_state.retry_attempts, issue_id)
+    refute Map.has_key?(updated_state.running, issue_id)
+  end
+
+  test "runner refuses an ineligible issue before workspace creation" do
+    test_root = Path.join(System.tmp_dir!(), "symphony-elixir-ineligible-runner")
+    File.rm_rf!(test_root)
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "linear",
+        tracker_project_slug: "development-automation-725d5477b053",
+        tracker_team_id: "team-nembra",
+        tracker_required_labels: ["Agent Eligible"],
+        tracker_active_states: ["Ready"],
+        workspace_root: test_root,
+        max_concurrent_agents: 1
+      )
+
+      issue = %Issue{
+        id: "runner-r4",
+        identifier: "NEM-R4",
+        title: "R4 must not create a workspace",
+        state: "Ready",
+        labels: ["Agent Eligible", "R4 — Owner Only", "None"],
+        project_slug: "development-automation-725d5477b053",
+        team_id: "team-nembra",
+        dispatchable: true
+      }
+
+      assert_raise RuntimeError, ~r/ineligible_for_autonomous_dispatch/, fn ->
+        AgentRunner.run(issue)
+      end
+
+      refute File.exists?(Path.join(test_root, issue.identifier))
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "retry releases its claim when dispatch revalidation no longer finds the issue" do
     test_root =
       Path.join(

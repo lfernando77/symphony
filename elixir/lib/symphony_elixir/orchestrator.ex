@@ -8,7 +8,7 @@ defmodule SymphonyElixir.Orchestrator do
   import Bitwise, only: [<<<: 2]
 
   alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
-  alias SymphonyElixir.Tracker.Issue
+  alias SymphonyElixir.Tracker.{AutonomousEligibility, Issue}
 
   @continuation_retry_delay_ms 1_000
   @failure_retry_base_ms 10_000
@@ -218,7 +218,8 @@ defmodule SymphonyElixir.Orchestrator do
         issue_url: running_entry.issue.url,
         delay_type: :continuation,
         worker_host: Map.get(running_entry, :worker_host),
-        workspace_path: Map.get(running_entry, :workspace_path)
+        workspace_path: Map.get(running_entry, :workspace_path),
+        issue: running_entry.issue
       })
     end
   end
@@ -249,7 +250,8 @@ defmodule SymphonyElixir.Orchestrator do
       issue_url: running_entry.issue.url,
       error: "agent exited: #{inspect(reason)}",
       worker_host: Map.get(running_entry, :worker_host),
-      workspace_path: Map.get(running_entry, :workspace_path)
+      workspace_path: Map.get(running_entry, :workspace_path),
+      issue: running_entry.issue
     })
   end
 
@@ -630,7 +632,8 @@ defmodule SymphonyElixir.Orchestrator do
         |> schedule_issue_retry(issue_id, next_attempt, %{
           identifier: identifier,
           issue_url: running_entry.issue.url,
-          error: "stalled for #{elapsed_ms}ms without codex activity"
+          error: "stalled for #{elapsed_ms}ms without codex activity",
+          issue: running_entry.issue
         })
       end
     else
@@ -870,7 +873,8 @@ defmodule SymphonyElixir.Orchestrator do
   defp candidate_issue?(_issue, _active_states, _terminal_states), do: false
 
   defp issue_routable?(%Issue{} = issue) do
-    Issue.routable?(issue, Config.settings!().tracker.required_labels)
+    tracker_settings = Config.settings!().tracker
+    AutonomousEligibility.dispatchable?(issue, tracker_settings)
   end
 
   defp terminal_issue_state?(state_name, terminal_states) when is_binary(state_name) do
@@ -998,7 +1002,8 @@ defmodule SymphonyElixir.Orchestrator do
           identifier: issue.identifier,
           issue_url: issue.url,
           error: "failed to spawn agent: #{inspect(reason)}",
-          worker_host: worker_host
+          worker_host: worker_host,
+          issue: issue
         })
     end
   end
@@ -1021,7 +1026,13 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp revalidate_issue_for_dispatch(issue, _issue_fetcher, _terminal_states), do: {:ok, issue}
+  defp revalidate_issue_for_dispatch(issue, _issue_fetcher, terminal_states) do
+    if retry_candidate_issue?(issue, terminal_states) do
+      {:ok, issue}
+    else
+      {:skip, issue}
+    end
+  end
 
   defp complete_issue(%State{} = state, issue_id) do
     %{
@@ -1033,6 +1044,15 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp schedule_issue_retry(%State{} = state, issue_id, attempt, metadata)
        when is_binary(issue_id) and is_map(metadata) do
+    if retry_allowed?(issue_id, metadata) do
+      schedule_issue_retry_now(state, issue_id, attempt, metadata)
+    else
+      Logger.info("Dropping retry for ineligible issue_id=#{issue_id}")
+      release_issue_claim(state, issue_id)
+    end
+  end
+
+  defp schedule_issue_retry_now(%State{} = state, issue_id, attempt, metadata) do
     previous_retry = Map.get(state.retry_attempts, issue_id, %{attempt: 0})
     next_attempt = if is_integer(attempt), do: attempt, else: previous_retry.attempt + 1
     delay_ms = retry_delay(next_attempt, metadata)
@@ -1070,6 +1090,19 @@ defmodule SymphonyElixir.Orchestrator do
             workspace_path: workspace_path
           })
     }
+  end
+
+  defp retry_allowed?(issue_id, _metadata) do
+    tracker_settings = Config.settings!().tracker
+
+    if AutonomousEligibility.enforced?(tracker_settings) do
+      case Tracker.fetch_issues_by_ids([issue_id]) do
+        {:ok, [%Issue{} = issue | _]} -> retry_candidate_issue?(issue, terminal_state_set())
+        _ -> false
+      end
+    else
+      true
+    end
   end
 
   defp pop_retry_attempt_state(%State{} = state, issue_id, retry_token) when is_reference(retry_token) do
