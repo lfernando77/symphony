@@ -1,0 +1,106 @@
+defmodule SymphonyElixir.AutonomousEligibilityTest do
+  use ExUnit.Case, async: true
+
+  alias SymphonyElixir.Tracker.{AutonomousEligibility, Issue}
+
+  @tracker %{
+    active_states: ["Ready"],
+    project_slug: "development-automation-725d5477b053",
+    team_id: "team-nembra",
+    agent_eligible_label: "Agent Eligible",
+    autonomous_risk_labels: ["R1 — Low Risk", "R2 — Bounded Development"],
+    owner_gate_none_label: "None",
+    owner_gate_blocking_labels: [
+      "needs-owner",
+      "Owner Review",
+      "Owner Staging Approval",
+      "Owner Production",
+      "Owner Destructive Action"
+    ],
+    terminal_states: ["Done", "Canceled", "Duplicate"]
+  }
+
+  test "requires the complete explicit R1/R2 eligibility contract" do
+    assert allowed?(base_issue())
+
+    refute allowed?(%{base_issue() | labels: without(base_issue().labels, "Agent Eligible")})
+    refute allowed?(%{base_issue() | state: "In Progress"})
+
+    refute AutonomousEligibility.allowed?(
+             %{base_issue() | state: "In Progress"},
+             %{@tracker | active_states: ["Ready", "In Progress"]}
+           )
+
+    refute allowed?(%{base_issue() | project_slug: "other-project"})
+    refute allowed?(%{base_issue() | team_id: "other-team"})
+    refute AutonomousEligibility.allowed?(base_issue(), Map.delete(@tracker, :team_id))
+  end
+
+  for risk_label <- ["R0 — Observation", "R3 — Sensitive", "R4 — Owner Only"] do
+    test "rejects #{risk_label} autonomous dispatch" do
+      assert not allowed?(%{base_issue() | labels: replace_risk(base_issue().labels, unquote(risk_label))})
+    end
+  end
+
+  test "rejects ambiguous or missing risk signals" do
+    assert not allowed?(%{base_issue() | labels: replace_risk(base_issue().labels, nil)})
+
+    assert not allowed?(%{
+             base_issue()
+             | labels: base_issue().labels ++ ["R1 — Low Risk"]
+           })
+  end
+
+  test "rejects every owner-gated form and requires None" do
+    for owner_label <- [
+          "Owner Review",
+          "Owner Staging Approval",
+          "Owner Production",
+          "Owner Destructive Action",
+          "needs-owner"
+        ] do
+      labels = without(base_issue().labels, "None") ++ [owner_label]
+      assert not allowed?(%{base_issue() | labels: labels})
+    end
+
+    assert not allowed?(%{base_issue() | labels: without(base_issue().labels, "None")})
+  end
+
+  test "rejects unresolved, unknown, and non-terminal blockers" do
+    for blocker <- [
+          %{id: "blocker-1", identifier: "NEM-BLOCKED", state: "In Progress"},
+          %{id: "blocker-2", identifier: "NEM-UNKNOWN", state: nil},
+          %{id: "blocker-3", identifier: "NEM-MALFORMED"}
+        ] do
+      assert not allowed?(%{base_issue() | blocked_by: [blocker]})
+    end
+
+    assert allowed?(%{
+             base_issue()
+             | blocked_by: [%{id: "blocker-done", identifier: "NEM-DONE", state: "Done"}]
+           })
+  end
+
+  defp allowed?(issue), do: AutonomousEligibility.allowed?(issue, @tracker)
+
+  defp base_issue do
+    %Issue{
+      id: "issue-1",
+      identifier: "NEM-TEST",
+      title: "Bounded development test",
+      state: "Ready",
+      labels: ["Agent Eligible", "R2 — Bounded Development", "None"],
+      blocked_by: [],
+      project_slug: "development-automation-725d5477b053",
+      team_id: "team-nembra"
+    }
+  end
+
+  defp without(labels, target), do: Enum.reject(labels, &(&1 == target))
+
+  defp replace_risk(labels, nil), do: without(labels, "R2 — Bounded Development")
+
+  defp replace_risk(labels, replacement) do
+    without(labels, "R2 — Bounded Development") ++ [replacement]
+  end
+end

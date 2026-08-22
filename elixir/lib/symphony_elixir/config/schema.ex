@@ -47,15 +47,31 @@ defmodule SymphonyElixir.Config.Schema do
 
     @primary_key false
 
+    @default_agent_eligible_label "Agent Eligible"
+    @default_autonomous_risk_labels ["R1 — Low Risk", "R2 — Bounded Development"]
+    @default_owner_gate_none_label "None"
+    @default_owner_gate_blocking_labels [
+      "needs-owner",
+      "Owner Review",
+      "Owner Staging Approval",
+      "Owner Production",
+      "Owner Destructive Action"
+    ]
+
     embedded_schema do
       field(:kind, :string)
       field(:endpoint, :string)
       field(:api_key, :string)
       field(:project_slug, :string)
+      field(:team_id, :string)
       field(:assignee, :string)
       field(:provider, :map, default: %{})
       field(:secret_environment_names, {:array, :string}, default: [])
       field(:required_labels, {:array, :string}, default: [])
+      field(:agent_eligible_label, :string, default: @default_agent_eligible_label)
+      field(:autonomous_risk_labels, {:array, :string}, default: @default_autonomous_risk_labels)
+      field(:owner_gate_none_label, :string, default: @default_owner_gate_none_label)
+      field(:owner_gate_blocking_labels, {:array, :string}, default: @default_owner_gate_blocking_labels)
       field(:active_states, {:array, :string})
       field(:terminal_states, {:array, :string})
     end
@@ -70,9 +86,14 @@ defmodule SymphonyElixir.Config.Schema do
           :endpoint,
           :api_key,
           :project_slug,
+          :team_id,
           :assignee,
           :provider,
           :required_labels,
+          :agent_eligible_label,
+          :autonomous_risk_labels,
+          :owner_gate_none_label,
+          :owner_gate_blocking_labels,
           :active_states,
           :terminal_states
         ],
@@ -83,7 +104,23 @@ defmodule SymphonyElixir.Config.Schema do
         |> Enum.map(&(String.trim(&1) |> String.downcase()))
         |> Enum.uniq()
       end)
+      |> update_change(:autonomous_risk_labels, &normalize_labels/1)
+      |> update_change(:owner_gate_blocking_labels, &normalize_labels/1)
+      |> update_change(:agent_eligible_label, &normalize_label/1)
+      |> update_change(:owner_gate_none_label, &normalize_label/1)
     end
+
+    defp normalize_labels(labels) when is_list(labels) do
+      labels
+      |> Enum.map(&normalize_label/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+    end
+
+    defp normalize_labels(labels), do: labels
+
+    defp normalize_label(label) when is_binary(label), do: label |> String.trim() |> String.downcase()
+    defp normalize_label(label), do: label
   end
 
   defmodule Polling do
@@ -442,6 +479,7 @@ defmodule SymphonyElixir.Config.Schema do
       | endpoint: Map.get(provider, "endpoint", settings.tracker.endpoint),
         api_key: api_key,
         project_slug: Map.get(provider, "project_slug", settings.tracker.project_slug),
+        team_id: Map.get(provider, "team_id", settings.tracker.team_id),
         assignee: assignee,
         provider: provider,
         secret_environment_names: Enum.uniq(secret_environment_names),
