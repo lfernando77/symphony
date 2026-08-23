@@ -41,7 +41,7 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   @spec dispatchable?(Issue.t(), map()) :: boolean()
   def dispatchable?(%Issue{} = issue, tracker_settings) when is_map(tracker_settings) do
     Issue.routable?(issue, Map.get(tracker_settings, :required_labels, [])) and
-      (not enforced?(tracker_settings) or allowed?(issue, tracker_settings))
+      (not guarded?(tracker_settings) or allowed?(issue, tracker_settings))
   end
 
   def dispatchable?(_issue, _tracker_settings), do: false

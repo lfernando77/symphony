@@ -1448,6 +1448,120 @@ defmodule SymphonyElixir.CoreTest do
     refute_receive {:agent_runner_started, _}, 100
   end
 
+  test "guarded gate rejects R4, owner-gated, blocked, and ambiguous-risk candidates" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    test_pid = self()
+
+    Application.put_env(:symphony_elixir, :agent_runner_observer, fn issue ->
+      send(test_pid, {:agent_runner_started, issue.id})
+    end)
+
+    on_exit(fn -> Application.delete_env(:symphony_elixir, :agent_runner_observer) end)
+
+    issues = [
+      guarded_integration_issue("gate-r4", "R4 — Owner Only"),
+      %{guarded_integration_issue("gate-owner", "R1 — Low Risk") | labels: ["Agent Eligible", "R1 — Low Risk", "None", "Owner Review"]},
+      %{guarded_integration_issue("gate-blocked", "R1 — Low Risk") | blocked_by: [%{id: "blocker", state: "In Progress"}]},
+      %{guarded_integration_issue("gate-ambiguous-risk", "R1 — Low Risk") | labels: ["Agent Eligible", "R1 — Low Risk", "R2 — Bounded Development", "None"]}
+    ]
+
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+    state = %Orchestrator.State{
+      task_supervisor: task_supervisor,
+      max_concurrent_agents: 1,
+      running: %{},
+      claimed: MapSet.new(),
+      blocked: %{},
+      retry_attempts: %{}
+    }
+
+    final_state =
+      Enum.reduce(issues, state, fn issue, state ->
+        issue_id = issue.id
+
+        state =
+          Orchestrator.choose_issues_for_test(
+            [issue],
+            state,
+            fn [^issue_id] -> {:ok, [issue]} end
+          )
+
+        assert_receive {:autonomous_gate_rejected, ^issue_id, gate_pid, :ineligible_for_autonomous_dispatch}, 1_000
+        gate_ref = state.gates[issue.id].ref
+
+        state =
+          Orchestrator.handle_autonomous_gate_rejected_for_test(
+            state,
+            issue.id,
+            gate_pid,
+            :ineligible_for_autonomous_dispatch
+          )
+
+        assert_receive {:DOWN, ^gate_ref, :process, ^gate_pid, :normal}, 1_000
+
+        {:noreply, state} =
+          Orchestrator.handle_info({:DOWN, gate_ref, :process, gate_pid, :normal}, state)
+
+        assert state.gates == %{}
+        assert state.running == %{}
+        assert state.claimed == MapSet.new()
+        assert state.retry_attempts == %{}
+        state
+      end)
+
+    assert final_state.gates == %{}
+    assert final_state.running == %{}
+    assert final_state.retry_attempts == %{}
+    refute_receive {:agent_runner_started, _}, 100
+  end
+
+  test "duplicate guarded candidates create only one eligibility gate" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    issue = guarded_integration_issue("duplicate-candidate", "R3 — Sensitive")
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+    state = %Orchestrator.State{
+      task_supervisor: task_supervisor,
+      max_concurrent_agents: 1,
+      running: %{},
+      claimed: MapSet.new(),
+      blocked: %{},
+      retry_attempts: %{}
+    }
+
+    issue_id = issue.id
+    state = Orchestrator.choose_issues_for_test([issue, issue], state, fn [^issue_id] -> {:ok, [issue]} end)
+
+    assert map_size(state.gates) == 1
+    assert_receive {:autonomous_gate_rejected, ^issue_id, gate_pid, :ineligible_for_autonomous_dispatch}, 1_000
+    state = Orchestrator.handle_autonomous_gate_rejected_for_test(state, issue.id, gate_pid, :ineligible_for_autonomous_dispatch)
+    assert state.gates == %{}
+    assert state.running == %{}
+    assert state.retry_attempts == %{}
+  end
+
+  test "legacy Linear configuration without Agent Eligible retains provider routing" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "linear",
+      tracker_project_slug: "legacy-project",
+      tracker_required_labels: ["symphony"],
+      tracker_active_states: ["Ready"]
+    )
+
+    issue = %Issue{
+      id: "legacy-linear",
+      identifier: "NEM-LEGACY",
+      title: "Legacy routing",
+      state: "Ready",
+      labels: ["symphony"],
+      dispatchable: true
+    }
+
+    refute AutonomousEligibility.guarded?(Config.settings!().tracker)
+    assert AutonomousEligibility.dispatchable?(issue, Config.settings!().tracker)
+  end
+
   test "concurrency one starts only one gate and one AgentRunner for two candidates" do
     guarded_orchestrator_workflow!(max_concurrent_agents: 1)
     test_pid = self()
@@ -1911,6 +2025,32 @@ defmodule SymphonyElixir.CoreTest do
     assert {:error, {:eligibility_unconfirmed, :malformed_tracker_response}} =
              AgentRunner.continue_with_issue_for_test(issue, fn ["continuation-malformed"] ->
                {:ok, %{unexpected: true}}
+             end)
+  end
+
+  test "guarded continuation rejects an R1 to R3 mutation before another turn" do
+    guarded_orchestrator_workflow!(
+      tracker_project_slug: "configured-project",
+      tracker_team_id: "configured-team",
+      max_concurrent_agents: 1
+    )
+
+    issue = guarded_integration_issue("continuation-r3", "R1 — Low Risk")
+    refreshed_issue = %{issue | labels: ["Agent Eligible", "R3 — Sensitive", "None"]}
+
+    assert {:done, ^refreshed_issue} =
+             AgentRunner.continue_with_issue_for_test(issue, fn ["continuation-r3"] ->
+               {:ok, [refreshed_issue]}
+             end)
+  end
+
+  test "guarded continuation remains eligible for an unchanged R1 issue" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    issue = guarded_integration_issue("continuation-r1", "R1 — Low Risk")
+
+    assert {:continue, ^issue} =
+             AgentRunner.continue_with_issue_for_test(issue, fn ["continuation-r1"] ->
+               {:ok, [issue]}
              end)
   end
 
