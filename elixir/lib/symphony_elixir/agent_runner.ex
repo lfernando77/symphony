@@ -223,7 +223,7 @@ defmodule SymphonyElixir.AgentRunner do
   defp continue_with_guarded_issue?(issue, issue_id, issue_state_fetcher) do
     case AutonomousEligibility.fetch_current(issue_id, issue_state_fetcher) do
       {:ok, %Issue{} = refreshed_issue} -> continuation_result(issue, refreshed_issue)
-      {:error, {:eligibility_unconfirmed, :issue_not_found}} -> {:done, issue}
+      {:error, {:eligibility_unconfirmed, _reason} = reason} -> {:error, reason}
       {:error, reason} -> {:error, reason}
     end
   end

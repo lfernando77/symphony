@@ -91,6 +91,55 @@ defmodule SymphonyElixir.AutonomousEligibilityTest do
              AutonomousEligibility.safe_fetch(fn _issue_ids -> %{unexpected: true} end, ["issue-1"])
   end
 
+  for {field, value} <- [
+        {:id, nil},
+        {:identifier, nil},
+        {:title, nil},
+        {:state, nil},
+        {:project_slug, nil},
+        {:team_id, nil},
+        {:labels, nil},
+        {:blocked_by, nil},
+        {:dispatchable, nil}
+      ] do
+    test "rejects an issue missing #{field} before autonomous execution" do
+      issue = %{base_issue() | unquote(field) => unquote(value)}
+
+      assert {:error, {:eligibility_unconfirmed, _reason}} =
+               AutonomousEligibility.confirm_current(
+                 base_issue(),
+                 @tracker,
+                 fn ["issue-1"] -> {:ok, [issue]} end
+               )
+
+      refute AutonomousEligibility.allowed?(issue, @tracker)
+    end
+  end
+
+  for {field, value} <- [
+        {:identifier, "   "},
+        {:title, ""},
+        {:state, "  "},
+        {:project_slug, ""},
+        {:team_id, "   "}
+      ] do
+    test "rejects an issue with an empty #{field} before autonomous execution" do
+      issue = %{base_issue() | unquote(field) => unquote(value)}
+
+      assert {:error, {:eligibility_unconfirmed, {:malformed_issue, reason}}} =
+               AutonomousEligibility.confirm_current(
+                 base_issue(),
+                 @tracker,
+                 fn ["issue-1"] -> {:ok, [issue]} end
+               )
+
+      assert reason in [
+               {:empty_required_field, unquote(field)},
+               {:missing_required_field, unquote(field)}
+             ]
+    end
+  end
+
   defp allowed?(issue), do: AutonomousEligibility.allowed?(issue, @tracker)
 
   defp base_issue do

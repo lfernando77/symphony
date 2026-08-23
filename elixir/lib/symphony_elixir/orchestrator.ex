@@ -296,6 +296,15 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
+  defp handle_agent_down({:shutdown, {:non_retryable, reason}}, state, issue_id, _running_entry, session_id) do
+    Logger.warning(
+      "Agent task ended with a non-retryable eligibility result for issue_id=#{issue_id} " <>
+        "session_id=#{session_id}: #{inspect(reason)}"
+    )
+
+    release_issue_claim(state, issue_id)
+  end
+
   defp handle_agent_down(reason, state, issue_id, running_entry, session_id) do
     if input_required_blocker?(running_entry) do
       block_input_required_agent_down(state, issue_id, running_entry, session_id, reason)
@@ -604,6 +613,13 @@ defmodule SymphonyElixir.Orchestrator do
       handle_info({:agent_non_retryable, issue_id, agent_pid, reason}, state)
 
     updated_state
+  end
+
+  @doc false
+  @spec handle_agent_down_for_test(term(), term(), String.t(), map(), String.t()) :: term()
+  def handle_agent_down_for_test(reason, %State{} = state, issue_id, running_entry, session_id)
+      when is_binary(issue_id) and is_map(running_entry) and is_binary(session_id) do
+    handle_agent_down(reason, state, issue_id, running_entry, session_id)
   end
 
   @doc false
@@ -1241,7 +1257,7 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp spawn_unrestricted_agent(%State{} = state, issue, attempt, recipient, worker_host) do
     case Task.Supervisor.start_child(state.task_supervisor, fn ->
-           AgentRunner.run(issue, recipient, attempt: attempt, worker_host: worker_host)
+           run_agent_task(issue, recipient, attempt: attempt, worker_host: worker_host)
          end) do
       {:ok, pid} ->
         ref = Process.monitor(pid)
@@ -1283,6 +1299,7 @@ defmodule SymphonyElixir.Orchestrator do
           worker_host: worker_host,
           issue_state_fetcher: issue_fetcher
         )
+        |> exit_non_retryable_result()
       else
         {:error, reason} ->
           send(recipient, {:autonomous_gate_rejected, issue.id, self(), reason})
@@ -1300,6 +1317,26 @@ defmodule SymphonyElixir.Orchestrator do
       send(recipient, {:autonomous_gate_rejected, issue.id, self(), :gate_failed})
       :ok
   end
+
+  defp run_agent_task(issue, recipient, opts) do
+    issue
+    |> AgentRunner.run(recipient, opts)
+    |> exit_non_retryable_result()
+  end
+
+  defp exit_non_retryable_result({:error, reason}) do
+    if non_retryable_agent_reason?(reason) do
+      exit({:shutdown, {:non_retryable, reason}})
+    else
+      {:error, reason}
+    end
+  end
+
+  defp exit_non_retryable_result(result), do: result
+
+  defp non_retryable_agent_reason?(:ineligible_for_autonomous_dispatch), do: true
+  defp non_retryable_agent_reason?({:eligibility_unconfirmed, _reason}), do: true
+  defp non_retryable_agent_reason?(_reason), do: false
 
   defp revalidate_issue_for_dispatch(%Issue{id: issue_id}, issue_fetcher, terminal_states)
        when is_binary(issue_id) and is_function(issue_fetcher, 1) do

@@ -1805,6 +1805,58 @@ defmodule SymphonyElixir.CoreTest do
              AgentRunner.continue_with_issue_for_test(issue, fetcher)
   end
 
+  test "guarded continuation eligibility-unconfirmed issue-not-found is terminal without retry" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+
+    issue = guarded_integration_issue("continuation-missing", "R1 — Low Risk")
+
+    assert {:error, {:eligibility_unconfirmed, :issue_not_found}} =
+             AgentRunner.continue_with_issue_for_test(issue, fn ["continuation-missing"] ->
+               {:ok, []}
+             end)
+  end
+
+  test "guarded continuation eligibility lookup failure is terminal without retry" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+
+    issue = guarded_integration_issue("continuation-malformed", "R1 — Low Risk")
+
+    assert {:error, {:eligibility_unconfirmed, :malformed_tracker_response}} =
+             AgentRunner.continue_with_issue_for_test(issue, fn ["continuation-malformed"] ->
+               {:ok, %{unexpected: true}}
+             end)
+  end
+
+  test "non-retryable eligibility shutdown never schedules normal continuation" do
+    issue_id = "non-retryable-shutdown"
+
+    state = %Orchestrator.State{
+      running: %{},
+      claimed: MapSet.new([issue_id]),
+      retry_attempts: %{}
+    }
+
+    running_entry = %{
+      pid: self(),
+      ref: make_ref(),
+      identifier: "NEM-NONRETRY",
+      issue: %Issue{id: issue_id, identifier: "NEM-NONRETRY", title: "No continuation"},
+      started_at: DateTime.utc_now()
+    }
+
+    updated_state =
+      Orchestrator.handle_agent_down_for_test(
+        {:shutdown, {:non_retryable, {:eligibility_unconfirmed, :issue_not_found}}},
+        state,
+        issue_id,
+        running_entry,
+        "session-nonretry"
+      )
+
+    refute MapSet.member?(updated_state.claimed, issue_id)
+    assert updated_state.retry_attempts == %{}
+  end
+
   test "normal worker exit schedules active-state continuation retry" do
     issue_id = "issue-resume"
     ref = make_ref()

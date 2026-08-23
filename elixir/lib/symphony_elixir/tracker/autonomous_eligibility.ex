@@ -78,10 +78,9 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
       when is_binary(issue_id) and is_function(issue_fetcher, 1) do
     case safe_fetch(issue_fetcher, [issue_id]) do
       {:ok, [%Issue{id: ^issue_id} = issue]} ->
-        if complete_issue_shape?(issue) do
-          {:ok, issue}
-        else
-          {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+        case execution_shape(issue) do
+          :ok -> {:ok, issue}
+          {:error, reason} -> {:error, {:eligibility_unconfirmed, {:malformed_issue, reason}}}
         end
 
       {:ok, []} ->
@@ -123,28 +122,36 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   def valid_issue_shape?(issue), do: complete_issue_shape?(issue)
 
   defp confirm_issue_shape_and_eligibility(issue, tracker_settings) do
-    if complete_issue_shape?(issue) do
-      if authoritative_dispatchable?(issue, tracker_settings) do
-        {:ok, issue}
-      else
-        {:error, :ineligible_for_autonomous_dispatch}
-      end
-    else
-      {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+    case execution_shape(issue) do
+      :ok ->
+        if authoritative_dispatchable?(issue, tracker_settings) do
+          {:ok, issue}
+        else
+          {:error, :ineligible_for_autonomous_dispatch}
+        end
+
+      {:error, reason} ->
+        {:error, {:eligibility_unconfirmed, {:malformed_issue, reason}}}
     end
   end
 
   @spec allowed?(Issue.t(), map()) :: boolean()
   def allowed?(%Issue{} = issue, tracker_settings) when is_map(tracker_settings) do
-    with true <- state_allowed?(issue.state, Map.get(tracker_settings, :active_states)),
-         true <- scope_allowed?(issue, tracker_settings),
-         true <- label_present?(issue.labels, Map.get(tracker_settings, :agent_eligible_label)),
-         true <- permitted_risk?(issue.labels, Map.get(tracker_settings, :autonomous_risk_labels)),
-         true <- owner_gate_clear?(issue.labels, tracker_settings),
-         true <- unblocked?(issue.blocked_by, Map.get(tracker_settings, :terminal_states)) do
-      true
-    else
-      _ -> false
+    case execution_shape(issue) do
+      :ok ->
+        with true <- state_allowed?(issue.state, Map.get(tracker_settings, :active_states)),
+             true <- scope_allowed?(issue, tracker_settings),
+             true <- label_present?(issue.labels, Map.get(tracker_settings, :agent_eligible_label)),
+             true <- permitted_risk?(issue.labels, Map.get(tracker_settings, :autonomous_risk_labels)),
+             true <- owner_gate_clear?(issue.labels, tracker_settings),
+             true <- unblocked?(issue.blocked_by, Map.get(tracker_settings, :terminal_states)) do
+          true
+        else
+          _ -> false
+        end
+
+      {:error, _reason} ->
+        false
     end
   end
 
@@ -211,8 +218,12 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   defp normalize(value) when is_binary(value), do: value |> String.trim() |> String.downcase()
   defp normalize(_value), do: ""
 
-  defp complete_issue_shape?(%Issue{
+  defp complete_issue_shape?(issue), do: execution_shape(issue) == :ok
+
+  defp execution_shape(%Issue{
          id: issue_id,
+         identifier: identifier,
+         title: title,
          state: state,
          project_slug: project_slug,
          team_id: team_id,
@@ -220,10 +231,53 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
          blocked_by: blocked_by,
          dispatchable: dispatchable
        }) do
-    is_binary(issue_id) and is_binary(state) and is_binary(project_slug) and
-      is_binary(team_id) and is_list(labels) and is_list(blocked_by) and
-      is_boolean(dispatchable)
+    with :ok <- present_required_string(:id, issue_id),
+         :ok <- present_required_string(:identifier, identifier),
+         :ok <- present_required_string(:title, title),
+         :ok <- present_required_string(:state, state),
+         :ok <- present_required_string(:project_slug, project_slug),
+         :ok <- present_required_string(:team_id, team_id),
+         :ok <- valid_labels(labels),
+         :ok <- valid_blockers(blocked_by) do
+      valid_boolean(:dispatchable, dispatchable)
+    end
   end
 
-  defp complete_issue_shape?(_issue), do: false
+  defp execution_shape(_issue), do: {:error, :not_an_issue}
+
+  defp present_required_string(field, value) when is_binary(value) do
+    if String.trim(value) == "" do
+      {:error, {:empty_required_field, field}}
+    else
+      :ok
+    end
+  end
+
+  defp present_required_string(field, _value), do: {:error, {:missing_required_field, field}}
+
+  defp valid_labels(labels) when is_list(labels) do
+    if Enum.all?(labels, &(is_binary(&1) and String.trim(&1) != "")) do
+      :ok
+    else
+      {:error, :invalid_labels}
+    end
+  end
+
+  defp valid_labels(_labels), do: {:error, :invalid_labels}
+
+  defp valid_blockers(blocked_by) when is_list(blocked_by) do
+    if Enum.all?(blocked_by, &valid_blocker?/1) do
+      :ok
+    else
+      {:error, :invalid_blockers}
+    end
+  end
+
+  defp valid_blockers(_blocked_by), do: {:error, :invalid_blockers}
+
+  defp valid_blocker?(%{state: state}) when is_binary(state), do: String.trim(state) != ""
+  defp valid_blocker?(_blocker), do: false
+
+  defp valid_boolean(_field, value) when is_boolean(value), do: :ok
+  defp valid_boolean(field, _value), do: {:error, {:invalid_required_field, field}}
 end
