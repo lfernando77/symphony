@@ -398,6 +398,43 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   @doc false
+  @spec choose_issues_for_test([Issue.t()], term(), ([String.t()] -> term())) :: term()
+  def choose_issues_for_test(issues, %State{} = state, issue_fetcher)
+      when is_list(issues) and is_function(issue_fetcher, 1) do
+    choose_issues(issues, state, issue_fetcher)
+  end
+
+  @doc false
+  @spec handle_retry_issue_for_test(
+          term(),
+          String.t(),
+          non_neg_integer(),
+          map(),
+          ([String.t()] -> term())
+        ) :: term()
+  def handle_retry_issue_for_test(%State{} = state, issue_id, attempt, metadata, issue_fetcher)
+      when is_binary(issue_id) and is_integer(attempt) and attempt >= 0 and is_map(metadata) and
+             is_function(issue_fetcher, 1) do
+    {:noreply, updated_state} =
+      handle_retry_issue_with_fetcher(state, issue_id, attempt, metadata, issue_fetcher)
+
+    updated_state
+  end
+
+  @doc false
+  @spec schedule_issue_retry_for_test(
+          term(),
+          String.t(),
+          non_neg_integer() | nil,
+          map(),
+          ([String.t()] -> term())
+        ) :: term()
+  def schedule_issue_retry_for_test(%State{} = state, issue_id, attempt, metadata, issue_fetcher)
+      when is_binary(issue_id) and is_map(metadata) and is_function(issue_fetcher, 1) do
+    schedule_issue_retry(state, issue_id, attempt, metadata, issue_fetcher)
+  end
+
+  @doc false
   @spec sort_issues_for_dispatch_for_test([Issue.t()]) :: [Issue.t()]
   def sort_issues_for_dispatch_for_test(issues) when is_list(issues) do
     sort_issues_for_dispatch(issues)
@@ -781,7 +818,7 @@ defmodule SymphonyElixir.Orchestrator do
     }
   end
 
-  defp choose_issues(issues, state) do
+  defp choose_issues(issues, state, issue_fetcher \\ &Tracker.fetch_issues_by_ids/1) do
     active_states = active_state_set()
     terminal_states = terminal_state_set()
 
@@ -789,7 +826,7 @@ defmodule SymphonyElixir.Orchestrator do
     |> sort_issues_for_dispatch()
     |> Enum.reduce(state, fn issue, state_acc ->
       if should_dispatch_issue?(issue, state_acc, active_states, terminal_states) do
-        dispatch_issue(state_acc, issue)
+        dispatch_issue(state_acc, issue, nil, nil, issue_fetcher)
       else
         state_acc
       end
@@ -908,8 +945,14 @@ defmodule SymphonyElixir.Orchestrator do
     |> MapSet.new()
   end
 
-  defp dispatch_issue(%State{} = state, issue, attempt \\ nil, preferred_worker_host \\ nil) do
-    case refresh_issue_for_dispatch(issue) do
+  defp dispatch_issue(
+         %State{} = state,
+         issue,
+         attempt,
+         preferred_worker_host,
+         issue_fetcher
+       ) do
+    case refresh_issue_for_dispatch(issue, issue_fetcher) do
       {:ok, %Issue{} = refreshed_issue} ->
         do_dispatch_issue(state, refreshed_issue, attempt, preferred_worker_host)
 
@@ -921,8 +964,8 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp refresh_issue_for_dispatch(issue) do
-    case revalidate_issue_for_dispatch(issue, &Tracker.fetch_issues_by_ids/1, terminal_state_set()) do
+  defp refresh_issue_for_dispatch(issue, issue_fetcher \\ &Tracker.fetch_issues_by_ids/1) do
+    case revalidate_issue_for_dispatch(issue, issue_fetcher, terminal_state_set()) do
       {:ok, %Issue{} = refreshed_issue} ->
         {:ok, refreshed_issue}
 
@@ -942,19 +985,37 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp do_dispatch_issue(%State{} = state, issue, attempt, preferred_worker_host) do
-    recipient = self()
+    tracker_settings = Config.settings!().tracker
 
-    case select_worker_host(state, preferred_worker_host) do
-      :no_worker_capacity ->
-        Logger.debug("No SSH worker slots available for #{issue_context(issue)} preferred_worker_host=#{inspect(preferred_worker_host)}")
-        state
+    if AutonomousEligibility.authoritative_dispatchable?(issue, tracker_settings) do
+      recipient = self()
 
-      worker_host ->
-        spawn_issue_on_worker_host(state, issue, attempt, recipient, worker_host)
+      case select_worker_host(state, preferred_worker_host) do
+        :no_worker_capacity ->
+          Logger.debug("No SSH worker slots available for #{issue_context(issue)} preferred_worker_host=#{inspect(preferred_worker_host)}")
+          state
+
+        worker_host ->
+          spawn_issue_on_worker_host(state, issue, attempt, recipient, worker_host)
+      end
+    else
+      Logger.info("Skipping dispatch before claim/start for ineligible issue: #{issue_context(issue)}")
+      state
     end
   end
 
   defp spawn_issue_on_worker_host(%State{} = state, issue, attempt, recipient, worker_host) do
+    tracker_settings = Config.settings!().tracker
+
+    if AutonomousEligibility.authoritative_dispatchable?(issue, tracker_settings) do
+      spawn_issue_task(state, issue, attempt, recipient, worker_host)
+    else
+      Logger.info("Skipping spawn before claim/start for ineligible issue: #{issue_context(issue)}")
+      state
+    end
+  end
+
+  defp spawn_issue_task(%State{} = state, issue, attempt, recipient, worker_host) do
     case Task.Supervisor.start_child(state.task_supervisor, fn ->
            AgentRunner.run(issue, recipient, attempt: attempt, worker_host: worker_host)
          end) do
@@ -1044,10 +1105,15 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp schedule_issue_retry(%State{} = state, issue_id, attempt, metadata)
        when is_binary(issue_id) and is_map(metadata) do
-    if retry_allowed?(issue_id, metadata) do
+    schedule_issue_retry(state, issue_id, attempt, metadata, &Tracker.fetch_issues_by_ids/1)
+  end
+
+  defp schedule_issue_retry(%State{} = state, issue_id, attempt, metadata, issue_fetcher)
+       when is_binary(issue_id) and is_map(metadata) and is_function(issue_fetcher, 1) do
+    if retry_allowed?(issue_id, metadata, issue_fetcher) do
       schedule_issue_retry_now(state, issue_id, attempt, metadata)
     else
-      Logger.info("Dropping retry for ineligible issue_id=#{issue_id}")
+      Logger.info("Dropping retry for ineligible or unverified issue_id=#{issue_id}")
       release_issue_claim(state, issue_id)
     end
   end
@@ -1092,11 +1158,11 @@ defmodule SymphonyElixir.Orchestrator do
     }
   end
 
-  defp retry_allowed?(issue_id, _metadata) do
+  defp retry_allowed?(issue_id, _metadata, issue_fetcher) do
     tracker_settings = Config.settings!().tracker
 
     if AutonomousEligibility.enforced?(tracker_settings) do
-      case Tracker.fetch_issues_by_ids([issue_id]) do
+      case issue_fetcher.([issue_id]) do
         {:ok, [%Issue{} = issue | _]} -> retry_candidate_issue?(issue, terminal_state_set())
         _ -> false
       end
@@ -1124,22 +1190,19 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_retry_issue(%State{} = state, issue_id, attempt, metadata) do
-    case Tracker.fetch_issues_by_ids([issue_id]) do
+    handle_retry_issue_with_fetcher(state, issue_id, attempt, metadata, &Tracker.fetch_issues_by_ids/1)
+  end
+
+  defp handle_retry_issue_with_fetcher(%State{} = state, issue_id, attempt, metadata, issue_fetcher) do
+    case issue_fetcher.([issue_id]) do
       {:ok, issues} ->
         issues
         |> find_issue_by_id(issue_id)
         |> handle_retry_issue_lookup(state, issue_id, attempt, metadata)
 
       {:error, reason} ->
-        Logger.warning("Retry poll failed for issue_id=#{issue_id} issue_identifier=#{metadata[:identifier] || issue_id}: #{inspect(reason)}")
-
-        {:noreply,
-         schedule_issue_retry(
-           state,
-           issue_id,
-           attempt + 1,
-           Map.merge(metadata, %{error: "retry poll failed: #{inspect(reason)}"})
-         )}
+        Logger.warning("Retry eligibility lookup failed; dropping retry for issue_id=#{issue_id} issue_identifier=#{metadata[:identifier] || issue_id}: #{inspect(reason)}")
+        {:noreply, release_issue_claim(state, issue_id)}
     end
   end
 
@@ -1226,16 +1289,8 @@ defmodule SymphonyElixir.Orchestrator do
           handle_retry_issue_lookup(refreshed_issue, state, issue.id, attempt, metadata)
 
         {:error, reason} ->
-          {:noreply,
-           schedule_issue_retry(
-             state,
-             issue.id,
-             attempt + 1,
-             Map.merge(metadata, %{
-               identifier: issue.identifier,
-               error: "retry dispatch refresh failed: #{inspect(reason)}"
-             })
-           )}
+          Logger.warning("Retry eligibility refresh failed; dropping retry for issue_id=#{issue.id}: #{inspect(reason)}")
+          {:noreply, release_issue_claim(state, issue.id)}
       end
     else
       Logger.debug("No available slots for retrying #{issue_context(issue)}; retrying again")

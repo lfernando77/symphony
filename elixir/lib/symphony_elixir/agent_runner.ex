@@ -20,6 +20,8 @@ defmodule SymphonyElixir.AgentRunner do
 
   @spec run(map(), pid() | nil, keyword()) :: :ok | no_return()
   def run(issue, codex_update_recipient \\ nil, opts \\ []) do
+    notify_test_runner_observer(issue)
+
     # The orchestrator owns host retries so one worker lifetime never hops machines.
     worker_host = selected_worker_host(Keyword.get(opts, :worker_host), Config.settings!().worker.ssh_hosts)
 
@@ -70,6 +72,13 @@ defmodule SymphonyElixir.AgentRunner do
 
     not AutonomousEligibility.enforced?(tracker_settings) or
       AutonomousEligibility.dispatchable?(issue, tracker_settings)
+  end
+
+  defp notify_test_runner_observer(issue) do
+    case Application.get_env(:symphony_elixir, :agent_runner_observer) do
+      observer when is_function(observer, 1) -> observer.(issue)
+      _ -> :ok
+    end
   end
 
   defp codex_message_handler(recipient, issue) do

@@ -957,7 +957,7 @@ defmodule SymphonyElixir.CoreTest do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_kind: "linear",
       tracker_project_slug: "development-automation-725d5477b053",
-      tracker_team_id: "team-nembra",
+      tracker_team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
       tracker_required_labels: ["Agent Eligible"],
       tracker_active_states: ["Ready"],
       max_concurrent_agents: 1
@@ -970,7 +970,7 @@ defmodule SymphonyElixir.CoreTest do
       state: "Ready",
       labels: ["Agent Eligible", "R3 — Sensitive", "None"],
       project_slug: "development-automation-725d5477b053",
-      team_id: "team-nembra",
+      team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
       dispatchable: true
     }
 
@@ -988,7 +988,7 @@ defmodule SymphonyElixir.CoreTest do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_kind: "linear",
       tracker_project_slug: "development-automation-725d5477b053",
-      tracker_team_id: "team-nembra",
+      tracker_team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
       tracker_required_labels: ["Agent Eligible"],
       tracker_active_states: ["Ready"],
       max_concurrent_agents: 1
@@ -1003,7 +1003,7 @@ defmodule SymphonyElixir.CoreTest do
       state: "Ready",
       labels: ["Agent Eligible", "R2 — Bounded Development", "None"],
       project_slug: "development-automation-725d5477b053",
-      team_id: "team-nembra",
+      team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
       dispatchable: true
     }
 
@@ -1044,7 +1044,7 @@ defmodule SymphonyElixir.CoreTest do
       write_workflow_file!(Workflow.workflow_file_path(),
         tracker_kind: "linear",
         tracker_project_slug: "development-automation-725d5477b053",
-        tracker_team_id: "team-nembra",
+        tracker_team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
         tracker_required_labels: ["Agent Eligible"],
         tracker_active_states: ["Ready"],
         workspace_root: test_root,
@@ -1058,7 +1058,7 @@ defmodule SymphonyElixir.CoreTest do
         state: "Ready",
         labels: ["Agent Eligible", "R4 — Owner Only", "None"],
         project_slug: "development-automation-725d5477b053",
-        team_id: "team-nembra",
+        team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
         dispatchable: true
       }
 
@@ -1070,6 +1070,151 @@ defmodule SymphonyElixir.CoreTest do
     after
       File.rm_rf(test_root)
     end
+  end
+
+  test "orchestrator rejects a refreshed R3 issue before active state or retry state" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    test_pid = self()
+
+    Application.put_env(:symphony_elixir, :agent_runner_observer, fn issue ->
+      send(test_pid, {:agent_runner_started, issue.id})
+    end)
+
+    on_exit(fn -> Application.delete_env(:symphony_elixir, :agent_runner_observer) end)
+
+    initially_seen_as_eligible = guarded_integration_issue("orchestrator-r3", "R1 — Low Risk")
+    refreshed_as_ineligible = %{initially_seen_as_eligible | labels: ["Agent Eligible", "R3 — Sensitive", "None"]}
+
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+    state = %Orchestrator.State{
+      task_supervisor: task_supervisor,
+      max_concurrent_agents: 1,
+      running: %{},
+      claimed: MapSet.new(),
+      blocked: %{},
+      retry_attempts: %{}
+    }
+
+    updated_state =
+      Orchestrator.choose_issues_for_test(
+        [initially_seen_as_eligible],
+        state,
+        fn ["orchestrator-r3"] -> {:ok, [refreshed_as_ineligible]} end
+      )
+
+    assert updated_state.running == %{}
+    assert updated_state.claimed == MapSet.new()
+    assert updated_state.retry_attempts == %{}
+    assert Task.Supervisor.children(task_supervisor) == []
+    refute_receive {:agent_runner_started, _}, 100
+  end
+
+  test "orchestrator reaches AgentRunner exactly once for an eligible R1 issue" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    test_pid = self()
+
+    Application.put_env(:symphony_elixir, :agent_runner_observer, fn issue ->
+      send(test_pid, {:agent_runner_started, self(), issue.id})
+
+      receive do
+        :release_agent_runner -> :ok
+      end
+    end)
+
+    on_exit(fn -> Application.delete_env(:symphony_elixir, :agent_runner_observer) end)
+
+    issue = guarded_integration_issue("orchestrator-r1", "R1 — Low Risk")
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+    state = %Orchestrator.State{
+      task_supervisor: task_supervisor,
+      max_concurrent_agents: 1,
+      running: %{},
+      claimed: MapSet.new(),
+      blocked: %{},
+      retry_attempts: %{}
+    }
+
+    updated_state =
+      Orchestrator.choose_issues_for_test([issue], state, fn ["orchestrator-r1"] -> {:ok, [issue]} end)
+
+    assert_receive {:agent_runner_started, worker_pid, "orchestrator-r1"}, 1_000
+    refute_receive {:agent_runner_started, _, "orchestrator-r1"}, 100
+    assert Map.has_key?(updated_state.running, issue.id)
+    assert MapSet.member?(updated_state.claimed, issue.id)
+    assert updated_state.retry_attempts == %{}
+    assert Task.Supervisor.children(task_supervisor) == [worker_pid]
+
+    send(worker_pid, :release_agent_runner)
+    assert :ok = Task.Supervisor.terminate_child(task_supervisor, worker_pid)
+  end
+
+  test "retry re-fetch cancels an eligible R1 issue after it becomes R3" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    test_pid = self()
+
+    Application.put_env(:symphony_elixir, :agent_runner_observer, fn issue ->
+      send(test_pid, {:agent_runner_started, issue.id})
+    end)
+
+    on_exit(fn -> Application.delete_env(:symphony_elixir, :agent_runner_observer) end)
+
+    issue = guarded_integration_issue("retry-r3", "R1 — Low Risk")
+    ineligible_issue = %{issue | labels: ["Agent Eligible", "R3 — Sensitive", "None"]}
+
+    state = %Orchestrator.State{
+      claimed: MapSet.new([issue.id]),
+      retry_attempts: %{issue.id => %{attempt: 1, timer_ref: nil}},
+      running: %{}
+    }
+
+    updated_state =
+      Orchestrator.handle_retry_issue_for_test(
+        state,
+        issue.id,
+        1,
+        %{identifier: issue.identifier, error: "agent exited"},
+        fn ["retry-r3"] -> {:ok, [ineligible_issue]} end
+      )
+
+    refute_receive {:agent_runner_started, _}, 100
+    refute MapSet.member?(updated_state.claimed, issue.id)
+    refute Map.has_key?(updated_state.running, issue.id)
+    refute Map.has_key?(updated_state.retry_attempts, issue.id)
+  end
+
+  test "eligibility lookup errors fail closed without dispatch or retry" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    test_pid = self()
+
+    Application.put_env(:symphony_elixir, :agent_runner_observer, fn issue ->
+      send(test_pid, {:agent_runner_started, issue.id})
+    end)
+
+    on_exit(fn -> Application.delete_env(:symphony_elixir, :agent_runner_observer) end)
+
+    issue_id = "lookup-error"
+
+    state = %Orchestrator.State{
+      claimed: MapSet.new([issue_id]),
+      retry_attempts: %{},
+      running: %{}
+    }
+
+    updated_state =
+      Orchestrator.schedule_issue_retry_for_test(
+        state,
+        issue_id,
+        1,
+        %{identifier: "NEM-LOOKUP", error: "agent exited"},
+        fn ["lookup-error"] -> {:error, :tracker_unavailable} end
+      )
+
+    refute_receive {:agent_runner_started, _}, 100
+    refute MapSet.member?(updated_state.claimed, issue_id)
+    assert updated_state.retry_attempts == %{}
+    assert updated_state.running == %{}
   end
 
   test "retry releases its claim when dispatch revalidation no longer finds the issue" do
@@ -2479,5 +2624,36 @@ defmodule SymphonyElixir.CoreTest do
     after
       File.rm_rf(test_root)
     end
+  end
+
+  defp guarded_orchestrator_workflow!(overrides) do
+    write_workflow_file!(
+      Workflow.workflow_file_path(),
+      Keyword.merge(
+        [
+          tracker_kind: "linear",
+          tracker_project_slug: "development-automation-725d5477b053",
+          tracker_team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
+          tracker_required_labels: ["Agent Eligible"],
+          tracker_active_states: ["Ready"],
+          max_concurrent_agents: 1
+        ],
+        overrides
+      )
+    )
+  end
+
+  defp guarded_integration_issue(issue_id, risk_label) do
+    %Issue{
+      id: issue_id,
+      identifier: "NEM-#{issue_id}",
+      title: "Guarded orchestrator integration test",
+      state: "Ready",
+      labels: ["Agent Eligible", risk_label, "None"],
+      project_slug: "development-automation-725d5477b053",
+      team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
+      blocked_by: [],
+      dispatchable: true
+    }
   end
 end

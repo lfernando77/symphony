@@ -10,10 +10,14 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
 
   alias SymphonyElixir.Tracker.Issue
 
+  @development_automation_project "development-automation-725d5477b053"
+  @nembra_team_id "f63d6703-f022-4a7b-951f-4ad88aa93714"
+
   @spec enforced?(map()) :: boolean()
   def enforced?(tracker_settings) when is_map(tracker_settings) do
     normalize(Map.get(tracker_settings, :kind)) == "linear" and
-      label_present?(Map.get(tracker_settings, :required_labels), Map.get(tracker_settings, :agent_eligible_label))
+      (Map.get(tracker_settings, :project_slug) == @development_automation_project or
+         Map.get(tracker_settings, :team_id) == @nembra_team_id)
   end
 
   def enforced?(_tracker_settings), do: false
@@ -25,6 +29,22 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   end
 
   def dispatchable?(_issue, _tracker_settings), do: false
+
+  @doc """
+  Applies the complete autonomous predicate at the last safe point before a
+  worker task is created. Non-guarded tracker configurations retain their
+  provider routing behavior; the guarded Nembra Linear scope is fail-closed.
+  """
+  @spec authoritative_dispatchable?(Issue.t(), map()) :: boolean()
+  def authoritative_dispatchable?(%Issue{} = issue, tracker_settings) when is_map(tracker_settings) do
+    if enforced?(tracker_settings) do
+      allowed?(issue, tracker_settings)
+    else
+      Issue.routable?(issue, Map.get(tracker_settings, :required_labels, []))
+    end
+  end
+
+  def authoritative_dispatchable?(_issue, _tracker_settings), do: false
 
   @spec allowed?(Issue.t(), map()) :: boolean()
   def allowed?(%Issue{} = issue, tracker_settings) when is_map(tracker_settings) do
