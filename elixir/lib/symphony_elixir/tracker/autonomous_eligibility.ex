@@ -24,6 +24,20 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
 
   def enforced?(_tracker_settings), do: false
 
+  @doc """
+  Identifies Linear configurations that opt into the guarded autonomous
+  protocol. A malformed or out-of-scope configuration remains guarded so it
+  fails closed instead of falling through to unrestricted execution.
+  """
+  @spec guarded?(map()) :: boolean()
+  def guarded?(tracker_settings) when is_map(tracker_settings) do
+    enforced?(tracker_settings) or
+      (normalize(Map.get(tracker_settings, :kind)) == "linear" and
+         label_configured?(Map.get(tracker_settings, :required_labels)))
+  end
+
+  def guarded?(_tracker_settings), do: false
+
   @spec dispatchable?(Issue.t(), map()) :: boolean()
   def dispatchable?(%Issue{} = issue, tracker_settings) when is_map(tracker_settings) do
     Issue.routable?(issue, Map.get(tracker_settings, :required_labels, [])) and
@@ -39,7 +53,7 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   """
   @spec authoritative_dispatchable?(Issue.t(), map()) :: boolean()
   def authoritative_dispatchable?(%Issue{} = issue, tracker_settings) when is_map(tracker_settings) do
-    if enforced?(tracker_settings) do
+    if guarded?(tracker_settings) do
       allowed?(issue, tracker_settings)
     else
       Issue.routable?(issue, Map.get(tracker_settings, :required_labels, []))
@@ -177,6 +191,12 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   end
 
   defp label_present?(_labels, _expected), do: false
+
+  defp label_configured?(labels) when is_list(labels) do
+    Enum.any?(labels, &(normalize(&1) == "agent eligible"))
+  end
+
+  defp label_configured?(_labels), do: false
 
   defp permitted_risk?(labels, allowed_labels)
        when is_list(labels) and is_list(allowed_labels) do

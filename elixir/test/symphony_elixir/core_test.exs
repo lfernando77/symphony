@@ -988,6 +988,93 @@ defmodule SymphonyElixir.CoreTest do
     refute AutonomousEligibility.authoritative_dispatchable?(issue, Config.settings!().tracker)
   end
 
+  test "top-level guarded task path rejects a mis-scoped R3 issue without retry or side effects" do
+    test_root = Path.join(System.tmp_dir!(), "symphony-elixir-top-level-r3")
+    hook_marker = Path.join(test_root, "after-create-ran")
+    test_pid = self()
+    File.rm_rf!(test_root)
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "linear",
+        tracker_project_slug: "configured-project",
+        tracker_team_id: "configured-team",
+        tracker_required_labels: ["Agent Eligible"],
+        tracker_active_states: ["Ready"],
+        workspace_root: test_root,
+        hook_after_create: "touch #{hook_marker}",
+        max_concurrent_agents: 1
+      )
+
+      Application.put_env(:symphony_elixir, :agent_runner_observer, fn issue ->
+        send(test_pid, {:top_level_agent_runner_started, issue.id})
+      end)
+
+      on_exit(fn -> Application.delete_env(:symphony_elixir, :agent_runner_observer) end)
+
+      issue = %Issue{
+        id: "top-level-r3",
+        identifier: "NEM-TOP-R3",
+        title: "Out-of-scope R3 must fail closed",
+        state: "Ready",
+        labels: ["Agent Eligible", "R3 — Sensitive", "None"],
+        project_slug: "other-project",
+        team_id: "other-team",
+        blocked_by: [],
+        dispatchable: true
+      }
+
+      {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+      state = %Orchestrator.State{
+        task_supervisor: task_supervisor,
+        max_concurrent_agents: 1,
+        running: %{},
+        claimed: MapSet.new(),
+        blocked: %{},
+        retry_attempts: %{}
+      }
+
+      state =
+        Orchestrator.choose_issues_for_test(
+          [issue],
+          state,
+          sequenced_fetcher([{:ok, [issue]}, {:ok, [issue]}])
+        )
+
+      assert_receive {:autonomous_gate_rejected, "top-level-r3", gate_pid, :ineligible_for_autonomous_dispatch},
+                     1_000
+
+      gate_ref = state.gates[issue.id].ref
+
+      state =
+        Orchestrator.handle_autonomous_gate_rejected_for_test(
+          state,
+          issue.id,
+          gate_pid,
+          :ineligible_for_autonomous_dispatch
+        )
+
+      assert_receive {:DOWN, ^gate_ref, :process, ^gate_pid, :normal}, 1_000
+
+      {:noreply, state} =
+        Orchestrator.handle_info(
+          {:DOWN, gate_ref, :process, gate_pid, :normal},
+          state
+        )
+
+      refute_receive {:top_level_agent_runner_started, _}, 100
+      refute File.exists?(hook_marker)
+      refute File.exists?(Path.join(test_root, issue.identifier))
+      assert state.gates == %{}
+      assert state.running == %{}
+      assert state.claimed == MapSet.new()
+      assert state.retry_attempts == %{}
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "retry revalidation drops an issue that became ineligible after failure" do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_kind: "linear",

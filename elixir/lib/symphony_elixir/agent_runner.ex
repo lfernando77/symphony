@@ -75,14 +75,14 @@ defmodule SymphonyElixir.AgentRunner do
   defp dispatchable?(%Issue{} = issue) do
     tracker_settings = Config.settings!().tracker
 
-    not AutonomousEligibility.enforced?(tracker_settings) or
+    not AutonomousEligibility.guarded?(tracker_settings) or
       AutonomousEligibility.dispatchable?(issue, tracker_settings)
   end
 
   defp current_eligible_issue(%Issue{} = issue, opts) do
     tracker_settings = Config.settings!().tracker
 
-    if AutonomousEligibility.enforced?(tracker_settings) do
+    if AutonomousEligibility.guarded?(tracker_settings) do
       issue_fetcher = Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issues_by_ids/1)
       AutonomousEligibility.confirm_current(issue, tracker_settings, issue_fetcher)
     else
@@ -211,7 +211,7 @@ defmodule SymphonyElixir.AgentRunner do
   end
 
   defp continue_with_issue?(%Issue{id: issue_id} = issue, issue_state_fetcher) when is_binary(issue_id) do
-    if AutonomousEligibility.enforced?(Config.settings!().tracker) do
+    if AutonomousEligibility.guarded?(Config.settings!().tracker) do
       continue_with_guarded_issue?(issue, issue_id, issue_state_fetcher)
     else
       continue_with_unrestricted_issue?(issue, issue_id, issue_state_fetcher)

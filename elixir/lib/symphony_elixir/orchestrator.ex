@@ -1218,7 +1218,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp spawn_issue_on_worker_host(%State{} = state, issue, attempt, recipient, worker_host, issue_fetcher) do
-    if AutonomousEligibility.enforced?(Config.settings!().tracker) do
+    if AutonomousEligibility.guarded?(Config.settings!().tracker) do
       spawn_autonomous_gate(state, issue, attempt, recipient, worker_host, issue_fetcher)
     else
       spawn_unrestricted_agent(state, issue, attempt, recipient, worker_host)
@@ -1340,7 +1340,7 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp revalidate_issue_for_dispatch(%Issue{id: issue_id}, issue_fetcher, terminal_states)
        when is_binary(issue_id) and is_function(issue_fetcher, 1) do
-    if AutonomousEligibility.enforced?(Config.settings!().tracker) do
+    if AutonomousEligibility.guarded?(Config.settings!().tracker) do
       revalidate_guarded_issue(issue_id, issue_fetcher, terminal_states)
     else
       revalidate_unrestricted_issue(issue_id, issue_fetcher, terminal_states)
@@ -1458,7 +1458,7 @@ defmodule SymphonyElixir.Orchestrator do
   defp retry_allowed?(issue_id, _metadata, issue_fetcher) do
     tracker_settings = Config.settings!().tracker
 
-    if AutonomousEligibility.enforced?(tracker_settings) do
+    if AutonomousEligibility.guarded?(tracker_settings) do
       case AutonomousEligibility.confirm_current(%Issue{id: issue_id}, tracker_settings, issue_fetcher) do
         {:ok, %Issue{} = issue} -> retry_candidate_issue?(issue, terminal_state_set())
         {:error, _reason} -> false
@@ -1502,7 +1502,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp fetch_current_for_retry(issue_id, issue_fetcher) do
-    if AutonomousEligibility.enforced?(Config.settings!().tracker) do
+    if AutonomousEligibility.guarded?(Config.settings!().tracker) do
       AutonomousEligibility.fetch_current(issue_id, issue_fetcher)
     else
       case AutonomousEligibility.safe_fetch(issue_fetcher, [issue_id]) do
@@ -2076,7 +2076,7 @@ defmodule SymphonyElixir.Orchestrator do
   defp autonomous_retry_eligible?(%Issue{} = issue) do
     tracker_settings = Config.settings!().tracker
 
-    not AutonomousEligibility.enforced?(tracker_settings) or
+    not AutonomousEligibility.guarded?(tracker_settings) or
       AutonomousEligibility.authoritative_dispatchable?(issue, tracker_settings)
   end
 
