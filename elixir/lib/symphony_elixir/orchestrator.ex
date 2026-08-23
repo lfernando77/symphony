@@ -140,7 +140,13 @@ defmodule SymphonyElixir.Orchestrator do
 
           issue_id ->
             Logger.debug("Eligibility gate finished for issue_id=#{issue_id} reason=#{inspect(reason)}")
-            {:noreply, %{state | gates: Map.delete(state.gates || %{}, issue_id)}}
+
+            state =
+              state
+              |> Map.put(:gates, Map.delete(state.gates || %{}, issue_id))
+              |> release_issue_claim(issue_id)
+
+            {:noreply, state}
         end
 
       issue_id ->
@@ -171,7 +177,7 @@ defmodule SymphonyElixir.Orchestrator do
           | gates: Map.delete(state.gates || %{}, issue_id),
             running: Map.put(state.running, issue_id, running_entry),
             claimed: MapSet.put(state.claimed, issue_id),
-            retry_attempts: Map.delete(state.retry_attempts, issue_id)
+            retry_attempts: clear_retry_attempt(state.retry_attempts, issue_id)
         }
 
         Logger.info("Eligibility gate confirmed autonomous dispatch: #{issue_context(issue)}")
@@ -194,7 +200,13 @@ defmodule SymphonyElixir.Orchestrator do
       %{pid: ^gate_pid} ->
         Logger.info("Autonomous eligibility gate rejected issue_id=#{issue_id} reason=#{inspect(reason)}")
         notify_dashboard()
-        {:noreply, %{state | gates: Map.delete(state.gates || %{}, issue_id)}}
+
+        state =
+          state
+          |> Map.put(:gates, Map.delete(state.gates || %{}, issue_id))
+          |> release_issue_claim(issue_id)
+
+        {:noreply, state}
 
       _ ->
         {:noreply, state}
@@ -822,14 +834,10 @@ defmodule SymphonyElixir.Orchestrator do
           cleanup_issue_workspace(Map.get(running_entry, :issue, identifier), running_entry)
         end
 
-        %{
-          state
-          | running: Map.delete(state.running, issue_id),
-            claimed: MapSet.delete(state.claimed, issue_id),
-            blocked: Map.delete(state.blocked, issue_id),
-            retry_attempts: Map.delete(state.retry_attempts, issue_id),
-            eligibility_refresh_failures: Map.delete(state.eligibility_refresh_failures || %{}, issue_id)
-        }
+        state
+        |> Map.put(:running, Map.delete(state.running, issue_id))
+        |> Map.put(:eligibility_refresh_failures, Map.delete(state.eligibility_refresh_failures || %{}, issue_id))
+        |> release_issue_claim(issue_id)
 
       _ ->
         release_issue_claim(state, issue_id)
@@ -1031,7 +1039,7 @@ defmodule SymphonyElixir.Orchestrator do
     %{
       state
       | running: Map.delete(state.running, issue_id),
-        retry_attempts: Map.delete(state.retry_attempts, issue_id),
+        retry_attempts: clear_retry_attempt(state.retry_attempts, issue_id),
         claimed: MapSet.put(state.claimed, issue_id),
         blocked: Map.put(state.blocked, issue_id, blocked_entry)
     }
@@ -1246,7 +1254,7 @@ defmodule SymphonyElixir.Orchestrator do
                 attempt: attempt,
                 started_at: DateTime.utc_now()
               }),
-            retry_attempts: Map.delete(state.retry_attempts, issue.id)
+            retry_attempts: clear_retry_attempt(state.retry_attempts, issue.id)
         }
 
       {:error, reason} ->
@@ -1268,7 +1276,7 @@ defmodule SymphonyElixir.Orchestrator do
           state
           | running: Map.put(state.running, issue.id, running_entry(issue, pid, ref, worker_host, attempt, false)),
             claimed: MapSet.put(state.claimed, issue.id),
-            retry_attempts: Map.delete(state.retry_attempts, issue.id)
+            retry_attempts: clear_retry_attempt(state.retry_attempts, issue.id)
         }
 
       {:error, reason} ->
@@ -1286,10 +1294,8 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp run_autonomous_gate(issue, recipient, attempt, worker_host, issue_fetcher) do
-    result =
-      with {:ok, config} <- Config.settings(),
-           {:ok, refreshed_issue} <-
-             AutonomousEligibility.confirm_current(issue, config.tracker, issue_fetcher) do
+    case confirm_autonomous_gate(issue, issue_fetcher) do
+      {:ok, refreshed_issue} ->
         send(recipient, {:autonomous_gate_passed, issue.id, self(), refreshed_issue, attempt, worker_host})
 
         AgentRunner.run(
@@ -1300,22 +1306,28 @@ defmodule SymphonyElixir.Orchestrator do
           issue_state_fetcher: issue_fetcher
         )
         |> exit_non_retryable_result()
-      else
-        {:error, reason} ->
-          send(recipient, {:autonomous_gate_rejected, issue.id, self(), reason})
-          :ok
-      end
 
-    result
+      {:error, reason} ->
+        send(recipient, {:autonomous_gate_rejected, issue.id, self(), reason})
+        :ok
+    end
+  end
+
+  defp confirm_autonomous_gate(issue, issue_fetcher) do
+    with {:ok, config} <- Config.settings(),
+         {:ok, refreshed_issue} <-
+           AutonomousEligibility.confirm_current(issue, config.tracker, issue_fetcher) do
+      {:ok, refreshed_issue}
+    else
+      {:error, reason} -> {:error, reason}
+    end
   rescue
     exception ->
-      send(recipient, {:autonomous_gate_rejected, issue.id, self(), :gate_failed})
       Logger.warning("Eligibility gate failed closed for #{issue_context(issue)}: #{inspect(exception)}")
-      :ok
+      {:error, :gate_failed}
   catch
     _kind, _reason ->
-      send(recipient, {:autonomous_gate_rejected, issue.id, self(), :gate_failed})
-      :ok
+      {:error, :gate_failed}
   end
 
   defp run_agent_task(issue, recipient, opts) do
@@ -1396,7 +1408,7 @@ defmodule SymphonyElixir.Orchestrator do
     %{
       state
       | completed: MapSet.put(state.completed, issue_id),
-        retry_attempts: Map.delete(state.retry_attempts, issue_id)
+        retry_attempts: clear_retry_attempt(state.retry_attempts, issue_id)
     }
   end
 
@@ -1596,7 +1608,7 @@ defmodule SymphonyElixir.Orchestrator do
              refreshed_issue,
              attempt,
              metadata[:worker_host],
-             &Tracker.fetch_issues_by_ids/1
+             issue_fetcher
            )}
 
         {:skip, :missing} ->
@@ -1631,10 +1643,24 @@ defmodule SymphonyElixir.Orchestrator do
       state
       | claimed: MapSet.delete(state.claimed, issue_id),
         blocked: Map.delete(state.blocked, issue_id),
-        retry_attempts: Map.delete(state.retry_attempts, issue_id),
+        retry_attempts: clear_retry_attempt(state.retry_attempts, issue_id),
         eligibility_refresh_failures: Map.delete(state.eligibility_refresh_failures || %{}, issue_id)
     }
   end
+
+  defp clear_retry_attempt(retry_attempts, issue_id) when is_map(retry_attempts) do
+    cancel_retry_timer(Map.get(retry_attempts, issue_id))
+    Map.delete(retry_attempts, issue_id)
+  end
+
+  defp clear_retry_attempt(_retry_attempts, _issue_id), do: %{}
+
+  defp cancel_retry_timer(%{timer_ref: timer_ref}) when is_reference(timer_ref) do
+    Process.cancel_timer(timer_ref)
+    :ok
+  end
+
+  defp cancel_retry_timer(_retry_entry), do: :ok
 
   defp retry_delay(attempt, metadata) when is_integer(attempt) and attempt > 0 and is_map(metadata) do
     if metadata[:delay_type] == :continuation and attempt == 1 do

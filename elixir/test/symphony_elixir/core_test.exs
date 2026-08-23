@@ -1401,6 +1401,62 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
+  test "authorization rejection survives the monitored gate task without auxiliary ordering" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+
+    eligible_issue = guarded_integration_issue("monitored-r3", "R1 — Low Risk")
+    ineligible_issue = %{eligible_issue | labels: ["Agent Eligible", "R3 — Sensitive", "None"]}
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+    state = %Orchestrator.State{
+      task_supervisor: task_supervisor,
+      max_concurrent_agents: 1,
+      running: %{},
+      claimed: MapSet.new(),
+      blocked: %{},
+      retry_attempts: %{}
+    }
+
+    state =
+      Orchestrator.choose_issues_for_test(
+        [eligible_issue],
+        state,
+        sequenced_fetcher([
+          {:ok, [eligible_issue]},
+          {:ok, [eligible_issue]},
+          {:ok, [ineligible_issue]}
+        ])
+      )
+
+    assert_receive {:autonomous_gate_passed, "monitored-r3", gate_pid, ^eligible_issue, nil, nil}, 1_000
+    gate_ref = state.gates[eligible_issue.id].ref
+
+    state =
+      Orchestrator.handle_autonomous_gate_passed_for_test(
+        state,
+        eligible_issue.id,
+        gate_pid,
+        eligible_issue,
+        nil,
+        nil
+      )
+
+    non_retryable_reason = {:shutdown, {:non_retryable, :ineligible_for_autonomous_dispatch}}
+    assert_receive {:DOWN, ^gate_ref, :process, ^gate_pid, ^non_retryable_reason}, 1_000
+
+    {:noreply, state} =
+      Orchestrator.handle_info(
+        {:DOWN, gate_ref, :process, gate_pid, non_retryable_reason},
+        state
+      )
+
+    assert state.gates == %{}
+    assert state.running == %{}
+    assert state.claimed == MapSet.new()
+    assert state.retry_attempts == %{}
+    assert Task.Supervisor.children(task_supervisor) == []
+  end
+
   test "malformed gate lookup fails closed without a worker or retry" do
     guarded_orchestrator_workflow!(max_concurrent_agents: 1)
     test_pid = self()
@@ -1905,6 +1961,113 @@ defmodule SymphonyElixir.CoreTest do
     refute MapSet.member?(updated_state.claimed, issue.id)
     refute Map.has_key?(updated_state.running, issue.id)
     refute Map.has_key?(updated_state.retry_attempts, issue.id)
+  end
+
+  test "retry-time gate rejection releases the claim and restores capacity" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+
+    issue = guarded_integration_issue("retry-gate-r3", "R1 — Low Risk")
+    ineligible_issue = %{issue | labels: ["Agent Eligible", "R3 — Sensitive", "None"]}
+    unrelated_issue_id = "unrelated-claim"
+    timer_ref = Process.send_after(self(), :stale_retry_timer, 60_000)
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+    state = %Orchestrator.State{
+      task_supervisor: task_supervisor,
+      max_concurrent_agents: 1,
+      running: %{},
+      claimed: MapSet.new([issue.id, unrelated_issue_id]),
+      blocked: %{},
+      retry_attempts: %{
+        issue.id => %{attempt: 1, timer_ref: timer_ref}
+      }
+    }
+
+    state =
+      Orchestrator.handle_retry_issue_for_test(
+        state,
+        issue.id,
+        1,
+        %{identifier: issue.identifier, error: "runtime failure"},
+        sequenced_fetcher([
+          {:ok, [issue]},
+          {:ok, [issue]},
+          {:ok, [ineligible_issue]}
+        ])
+      )
+
+    assert_receive {:autonomous_gate_rejected, "retry-gate-r3", gate_pid, :ineligible_for_autonomous_dispatch}, 1_000
+
+    state =
+      Orchestrator.handle_autonomous_gate_rejected_for_test(
+        state,
+        issue.id,
+        gate_pid,
+        :ineligible_for_autonomous_dispatch
+      )
+
+    assert state.gates == %{}
+    assert state.running == %{}
+    assert state.claimed == MapSet.new([unrelated_issue_id])
+    assert state.retry_attempts == %{}
+    assert Process.read_timer(timer_ref) == false
+
+    state =
+      Orchestrator.handle_autonomous_gate_rejected_for_test(
+        state,
+        issue.id,
+        gate_pid,
+        :ineligible_for_autonomous_dispatch
+      )
+
+    assert state.claimed == MapSet.new([unrelated_issue_id])
+
+    next_issue = guarded_integration_issue("after-retry-gate", "R1 — Low Risk")
+
+    next_state =
+      Orchestrator.choose_issues_for_test(
+        [next_issue],
+        state,
+        sequenced_fetcher([{:ok, [next_issue]}, {:ok, [next_issue]}])
+      )
+
+    assert map_size(next_state.gates) == 1
+    assert Map.has_key?(next_state.gates, next_issue.id)
+  end
+
+  test "gate monitor cleanup releases only its reservation and is idempotent" do
+    issue_id = "crashed-gate"
+    unrelated_issue_id = "unrelated-gate-claim"
+    timer_ref = Process.send_after(self(), :crashed_gate_retry_timer, 60_000)
+    gate_ref = make_ref()
+    gate_pid = self()
+
+    state = %Orchestrator.State{
+      gates: %{issue_id => %{pid: gate_pid, ref: gate_ref}},
+      claimed: MapSet.new([issue_id, unrelated_issue_id]),
+      retry_attempts: %{issue_id => %{timer_ref: timer_ref}},
+      running: %{}
+    }
+
+    {:noreply, state} =
+      Orchestrator.handle_info(
+        {:DOWN, gate_ref, :process, gate_pid, :shutdown},
+        state
+      )
+
+    assert state.gates == %{}
+    assert state.running == %{}
+    assert state.claimed == MapSet.new([unrelated_issue_id])
+    assert state.retry_attempts == %{}
+    assert Process.read_timer(timer_ref) == false
+
+    {:noreply, duplicate_state} =
+      Orchestrator.handle_info(
+        {:DOWN, gate_ref, :process, gate_pid, :shutdown},
+        state
+      )
+
+    assert duplicate_state == state
   end
 
   test "eligibility lookup errors fail closed without dispatch or retry" do
