@@ -18,7 +18,7 @@ defmodule SymphonyElixir.AgentRunner do
     continue_with_issue?(issue, issue_state_fetcher)
   end
 
-  @spec run(map(), pid() | nil, keyword()) :: :ok | no_return()
+  @spec run(map(), pid() | nil, keyword()) :: :ok | {:error, term()} | no_return()
   def run(issue, codex_update_recipient \\ nil, opts \\ []) do
     notify_test_runner_observer(issue)
 
@@ -31,21 +31,26 @@ defmodule SymphonyElixir.AgentRunner do
       :ok ->
         :ok
 
-      {:error, reason} ->
-        Logger.error("Agent run failed for #{issue_context(issue)}: #{inspect(reason)}")
-        raise RuntimeError, "Agent run failed for #{issue_context(issue)}: #{inspect(reason)}"
+      {:error, reason} = result ->
+        if non_retryable_failure?(reason) do
+          notify_non_retryable(codex_update_recipient, issue, reason)
+          result
+        else
+          Logger.error("Agent run failed for #{issue_context(issue)}: #{inspect(reason)}")
+          raise RuntimeError, "Agent run failed for #{issue_context(issue)}: #{inspect(reason)}"
+        end
     end
   end
 
   defp run_on_worker_host(issue, codex_update_recipient, opts, worker_host) do
     Logger.info("Starting worker attempt for #{issue_context(issue)} worker_host=#{worker_host_for_log(worker_host)}")
 
-    case dispatchable?(issue) do
-      false ->
-        {:error, :ineligible_for_autonomous_dispatch}
+    case current_eligible_issue(issue, opts) do
+      {:ok, refreshed_issue} ->
+        run_eligible_worker(refreshed_issue, codex_update_recipient, opts, worker_host)
 
-      true ->
-        run_eligible_worker(issue, codex_update_recipient, opts, worker_host)
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -73,6 +78,34 @@ defmodule SymphonyElixir.AgentRunner do
     not AutonomousEligibility.enforced?(tracker_settings) or
       AutonomousEligibility.dispatchable?(issue, tracker_settings)
   end
+
+  defp current_eligible_issue(%Issue{} = issue, opts) do
+    tracker_settings = Config.settings!().tracker
+
+    if AutonomousEligibility.enforced?(tracker_settings) do
+      issue_fetcher = Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issues_by_ids/1)
+      AutonomousEligibility.confirm_current(issue, tracker_settings, issue_fetcher)
+    else
+      if dispatchable?(issue) do
+        {:ok, issue}
+      else
+        {:error, :ineligible_for_autonomous_dispatch}
+      end
+    end
+  end
+
+  defp non_retryable_failure?(:ineligible_for_autonomous_dispatch), do: true
+  defp non_retryable_failure?(:malformed_tracker_response), do: true
+  defp non_retryable_failure?(:issue_not_found), do: true
+  defp non_retryable_failure?({:tracker_lookup_failed, _reason}), do: true
+  defp non_retryable_failure?(_reason), do: false
+
+  defp notify_non_retryable(recipient, %Issue{id: issue_id}, reason)
+       when is_pid(recipient) and is_binary(issue_id) do
+    send(recipient, {:agent_non_retryable, issue_id, self(), reason})
+  end
+
+  defp notify_non_retryable(_recipient, _issue, _reason), do: :ok
 
   defp notify_test_runner_observer(issue) do
     case Application.get_env(:symphony_elixir, :agent_runner_observer) do
@@ -180,19 +213,19 @@ defmodule SymphonyElixir.AgentRunner do
   end
 
   defp continue_with_issue?(%Issue{id: issue_id} = issue, issue_state_fetcher) when is_binary(issue_id) do
-    case issue_state_fetcher.([issue_id]) do
-      {:ok, [%Issue{} = refreshed_issue | _]} ->
+    case AutonomousEligibility.fetch_current(issue_id, issue_state_fetcher) do
+      {:ok, %Issue{} = refreshed_issue} ->
         if active_issue_state?(refreshed_issue.state) and issue_routable?(refreshed_issue) do
           {:continue, refreshed_issue}
         else
           {:done, refreshed_issue}
         end
 
-      {:ok, []} ->
+      {:error, :issue_not_found} ->
         {:done, issue}
 
       {:error, reason} ->
-        {:error, {:issue_state_refresh_failed, reason}}
+        {:error, reason}
     end
   end
 

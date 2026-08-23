@@ -50,6 +50,33 @@ R0, R3, and R4 are never autonomous dispatch candidates. Removing
 `Agent Eligible`, changing the risk/owner labels, adding a blocker, or moving
 the issue out of `Ready` causes dispatch revalidation to skip it.
 
+## Execution-boundary contract
+
+Linear does not provide a conditional `updatedAt` mutation, compare-and-swap,
+lease, or atomic claim. A controller can therefore observe an issue and the
+issue can change before or during a later tracker read; a zero-width TOCTOU
+guarantee is not possible. The enforceable contract is narrower and explicit:
+
+- The orchestrator may create only a harmless internal eligibility-gate task
+  from the tracker prefilter. That gate re-fetches the exact issue and validates
+  the complete autonomous predicate before registering an active run or calling
+  `AgentRunner`.
+- `AgentRunner` repeats the exact current eligibility confirmation immediately
+  before workspace creation, hooks, repository work, or Codex/app-server
+  startup. An ineligible, malformed, missing, or failed lookup is a typed
+  non-retryable result and creates no worker side effect or retry.
+- Retry scheduling and retry dispatch re-fetch and revalidate current tracker
+  state. An issue that becomes ineligible is released without another worker or
+  backoff entry.
+- An autonomous worker that cannot be refreshed fails closed after three
+  consecutive malformed or unavailable eligibility refreshes. On the third
+  failure Symphony stops that worker, releases its claim, and schedules no
+  retry. Non-autonomous tracker work is unaffected by this bounded stop rule.
+
+Malformed responses, non-issue values, ambiguous risk labels, missing owner-gate
+`None`, owner-gated issues, blockers, out-of-scope issues, and R0/R3/R4 labels
+all fail closed at the gate and runner boundaries.
+
 ## Rollback
 
 Stop the Symphony process and restore the prior workflow/configuration. Remove

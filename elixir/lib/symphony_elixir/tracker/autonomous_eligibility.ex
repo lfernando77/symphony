@@ -46,6 +46,48 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
 
   def authoritative_dispatchable?(_issue, _tracker_settings), do: false
 
+  @doc """
+  Fetches and validates the current tracker representation before autonomous
+  execution. The response must contain exactly one issue with the requested
+  identity; every other response shape fails closed.
+  """
+  @spec confirm_current(Issue.t(), map(), ([String.t()] -> term())) ::
+          {:ok, Issue.t()} | {:error, term()}
+  def confirm_current(%Issue{id: issue_id} = _issue, tracker_settings, issue_fetcher)
+      when is_binary(issue_id) and is_map(tracker_settings) and is_function(issue_fetcher, 1) do
+    case safe_fetch(issue_fetcher, [issue_id]) do
+      {:ok, [%Issue{id: ^issue_id} = refreshed_issue]} ->
+        if authoritative_dispatchable?(refreshed_issue, tracker_settings) do
+          {:ok, refreshed_issue}
+        else
+          {:error, :ineligible_for_autonomous_dispatch}
+        end
+
+      {:ok, _unexpected} ->
+        {:error, :malformed_tracker_response}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  def confirm_current(_issue, _tracker_settings, _issue_fetcher),
+    do: {:error, :malformed_tracker_response}
+
+  @spec fetch_current(String.t(), ([String.t()] -> term())) ::
+          {:ok, Issue.t()} | {:error, term()}
+  def fetch_current(issue_id, issue_fetcher)
+      when is_binary(issue_id) and is_function(issue_fetcher, 1) do
+    case safe_fetch(issue_fetcher, [issue_id]) do
+      {:ok, [%Issue{id: ^issue_id} = issue]} -> {:ok, issue}
+      {:ok, []} -> {:error, :issue_not_found}
+      {:ok, _unexpected} -> {:error, :malformed_tracker_response}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def fetch_current(_issue_id, _issue_fetcher), do: {:error, :malformed_tracker_response}
+
   @spec allowed?(Issue.t(), map()) :: boolean()
   def allowed?(%Issue{} = issue, tracker_settings) when is_map(tracker_settings) do
     with true <- state_allowed?(issue.state, Map.get(tracker_settings, :active_states)),
@@ -122,4 +164,16 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
 
   defp normalize(value) when is_binary(value), do: value |> String.trim() |> String.downcase()
   defp normalize(_value), do: ""
+
+  defp safe_fetch(issue_fetcher, issue_ids) do
+    case issue_fetcher.(issue_ids) do
+      {:ok, issues} when is_list(issues) -> {:ok, issues}
+      {:error, reason} -> {:error, {:tracker_lookup_failed, reason}}
+      _unexpected -> {:error, :malformed_tracker_response}
+    end
+  rescue
+    _exception -> {:error, :tracker_lookup_failed}
+  catch
+    _kind, _reason -> {:error, :tracker_lookup_failed}
+  end
 end
