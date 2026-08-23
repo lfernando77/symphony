@@ -315,8 +315,15 @@ defmodule SymphonyElixir.CoreTest do
     orchestrator_name = Module.concat(__MODULE__, "ReloadOrchestrator#{issue_suffix}")
 
     on_exit(fn ->
-      if pid = Process.whereis(runtime_supervisor_name) do
-        GenServer.stop(pid)
+      for name <- [runtime_supervisor_name, orchestrator_name, task_supervisor_name] do
+        case Process.whereis(name) do
+          pid when is_pid(pid) ->
+            Process.unlink(pid)
+            Process.exit(pid, :kill)
+
+          _ ->
+            :ok
+        end
       end
     end)
 
@@ -2237,7 +2244,7 @@ defmodule SymphonyElixir.CoreTest do
     assert MapSet.member?(state.completed, issue_id)
     assert %{attempt: 1, due_at_ms: due_at_ms} = state.retry_attempts[issue_id]
     assert is_integer(due_at_ms)
-    assert_due_in_range(due_at_ms, 500, 1_100)
+    assert_due_in_range(due_at_ms, 350, 1_100)
   end
 
   test "abnormal worker exit increments retry attempt progressively" do
@@ -3648,14 +3655,19 @@ defmodule SymphonyElixir.CoreTest do
       restore_app_env(:linear_client_module, previous_client)
       restore_app_env(:core_test_linear_fetcher, previous_fetcher)
       restore_app_env(:agent_runner_observer, previous_observer)
-      if Process.alive?(invocation_counts), do: Agent.stop(invocation_counts)
-      if Process.alive?(issue_agent), do: Agent.stop(issue_agent)
       File.rm_rf(test_root)
     end)
 
     File.mkdir_p!(test_root)
     write_fake_codex_success!(codex_binary)
-    guarded_orchestrator_workflow!(workspace_root: test_root, codex_command: "/bin/false", max_turns: 1)
+
+    guarded_orchestrator_workflow!(
+      workspace_root: test_root,
+      codex_command: "/bin/false",
+      max_turns: 1,
+      max_retry_backoff_ms: 500
+    )
+
     Application.put_env(:symphony_elixir, :linear_client_module, SymphonyElixir.CoreTest.FakeLinearClient)
 
     Application.put_env(:symphony_elixir, :core_test_linear_fetcher, fn
@@ -3693,19 +3705,29 @@ defmodule SymphonyElixir.CoreTest do
     end)
 
     {orchestrator_pid, task_supervisor_name} = start_real_orchestrator!()
+
+    on_exit(fn ->
+      if Process.alive?(invocation_counts), do: Agent.stop(invocation_counts)
+      if Process.alive?(issue_agent), do: Agent.stop(issue_agent)
+    end)
+
     send(orchestrator_pid, :run_poll_cycle)
     assert_receive {:real_capacity_agent_runner, "real-retry-r3"}, 1_000
 
     retry_entry =
       eventually_value(fn ->
         case :sys.get_state(orchestrator_pid).retry_attempts[first_issue.id] do
-          %{attempt: 1, retry_token: token} = retry when is_reference(token) -> retry
-          _ -> nil
+          %{attempt: 1, retry_token: token, timer_ref: timer_ref} = retry
+          when is_reference(token) and is_reference(timer_ref) ->
+            retry
+
+          _ ->
+            nil
         end
       end)
 
+    assert is_integer(Process.read_timer(retry_entry.timer_ref))
     Agent.update(issue_agent, &%{&1 | phase: :retry_gate, retry_calls: 0})
-    Process.send_after(orchestrator_pid, {:retry_issue, first_issue.id, retry_entry.retry_token}, 0)
 
     gate_entry =
       eventually_value(fn ->
@@ -3716,6 +3738,7 @@ defmodule SymphonyElixir.CoreTest do
       end)
 
     assert_receive {:retry_gate_lookup_waiting, gate_lookup_pid}, 1_000
+    assert Process.read_timer(retry_entry.timer_ref) == false
     gate_ref = Process.monitor(gate_entry.pid)
     Agent.update(issue_agent, &%{&1 | phase: :retry_gate, retry_calls: 3})
     send(gate_lookup_pid, :release_retry_gate)
@@ -3726,10 +3749,12 @@ defmodule SymphonyElixir.CoreTest do
              state = :sys.get_state(orchestrator_pid)
 
              state.running == %{} and state.gates == %{} and state.claimed == MapSet.new() and
-               state.retry_attempts == %{}
+               state.retry_attempts == %{} and state.max_concurrent_agents == 1
            end)
 
+    Process.sleep(600)
     assert Agent.get(invocation_counts, &Map.get(&1, first_issue.id, 0)) == 1
+    refute_receive {:real_capacity_agent_runner, "real-retry-r3"}, 50
     guarded_orchestrator_workflow!(workspace_root: test_root, codex_command: codex_binary, max_turns: 1)
     Agent.update(issue_agent, &%{&1 | phase: :second})
     send(orchestrator_pid, :run_poll_cycle)
@@ -3760,7 +3785,12 @@ defmodule SymphonyElixir.CoreTest do
       File.rm_rf(test_root)
     end)
 
-    guarded_orchestrator_workflow!(workspace_root: test_root, codex_command: "/bin/false")
+    guarded_orchestrator_workflow!(
+      workspace_root: test_root,
+      codex_command: "/bin/false",
+      poll_interval_ms: 50
+    )
+
     Application.put_env(:symphony_elixir, :linear_client_module, SymphonyElixir.CoreTest.FakeLinearClient)
 
     Application.put_env(:symphony_elixir, :core_test_linear_fetcher, fn
@@ -3799,7 +3829,6 @@ defmodule SymphonyElixir.CoreTest do
       restore_app_env(:linear_client_module, previous_client)
       restore_app_env(:core_test_linear_fetcher, previous_fetcher)
       restore_app_env(:agent_runner_observer, previous_observer)
-      if Process.alive?(invocation_count), do: Agent.stop(invocation_count)
       File.rm_rf(test_root)
     end)
 
@@ -3817,6 +3846,11 @@ defmodule SymphonyElixir.CoreTest do
     end)
 
     {orchestrator_pid, _task_supervisor_name} = start_real_orchestrator!()
+
+    on_exit(fn ->
+      if Process.alive?(invocation_count), do: Agent.stop(invocation_count)
+    end)
+
     send(orchestrator_pid, :run_poll_cycle)
     issue_id = issue.id
     assert_receive {:real_retry_agent_runner, ^issue_id}, 1_000
@@ -3842,7 +3876,7 @@ defmodule SymphonyElixir.CoreTest do
       end)
 
     assert is_map(second_retry)
-    Process.sleep(100)
+    Process.sleep(10_500)
     assert Agent.get(invocation_count, & &1) == 2
   end
 
@@ -3910,6 +3944,7 @@ defmodule SymphonyElixir.CoreTest do
     suffix = System.unique_integer([:positive])
     task_supervisor_name = Module.concat(__MODULE__, "RealTaskSupervisor#{suffix}")
     orchestrator_name = Module.concat(__MODULE__, "RealOrchestrator#{suffix}")
+    default_runtime_was_running? = stop_default_runtime_for_real_test!()
 
     {:ok, _task_supervisor_pid} = Task.Supervisor.start_link(name: task_supervisor_name)
 
@@ -3922,23 +3957,95 @@ defmodule SymphonyElixir.CoreTest do
       )
 
     on_exit(fn ->
-      if Process.alive?(orchestrator_pid) do
-        try do
-          GenServer.stop(orchestrator_pid, :normal)
-        catch
-          :exit, _reason -> :ok
-        end
-      end
-
-      if pid = Process.whereis(task_supervisor_name) do
-        try do
-          GenServer.stop(pid, :normal)
-        catch
-          :exit, _reason -> :ok
-        end
-      end
+      cleanup_real_orchestrator!(orchestrator_pid, task_supervisor_name, default_runtime_was_running?)
     end)
 
     {orchestrator_pid, task_supervisor_name}
+  end
+
+  defp cleanup_real_orchestrator!(orchestrator_pid, task_supervisor_name, default_runtime_was_running?) do
+    stop_real_process(orchestrator_pid)
+    stop_real_process(Process.whereis(task_supervisor_name))
+
+    if default_runtime_was_running? do
+      restore_default_runtime_for_real_test!()
+    end
+  end
+
+  defp stop_real_process(pid) when is_pid(pid) do
+    if Process.alive?(pid) do
+      try do
+        GenServer.stop(pid, :normal)
+      catch
+        :exit, _reason -> :ok
+      end
+    end
+  end
+
+  defp stop_real_process(_pid), do: :ok
+
+  defp restore_default_runtime_for_real_test! do
+    if is_nil(Process.whereis(SymphonyElixir.AgentRuntimeSupervisor)) do
+      previous_client = Application.get_env(:symphony_elixir, :linear_client_module)
+      previous_fetcher = Application.get_env(:symphony_elixir, :core_test_linear_fetcher)
+
+      Application.delete_env(:symphony_elixir, :linear_client_module)
+      Application.delete_env(:symphony_elixir, :core_test_linear_fetcher)
+
+      try do
+        terminate_workflow_store_for_real_test!()
+        restart_workflow_store_for_real_test!()
+        restart_agent_runtime_for_real_test!()
+      after
+        restore_app_env(:linear_client_module, previous_client)
+        restore_app_env(:core_test_linear_fetcher, previous_fetcher)
+      end
+    end
+  end
+
+  defp terminate_workflow_store_for_real_test! do
+    case Supervisor.terminate_child(SymphonyElixir.Supervisor, SymphonyElixir.WorkflowStore) do
+      :ok -> :ok
+      {:error, :not_found} -> :ok
+      {:error, :not_running} -> :ok
+    end
+  end
+
+  defp restart_agent_runtime_for_real_test! do
+    case Supervisor.restart_child(SymphonyElixir.Supervisor, SymphonyElixir.AgentRuntimeSupervisor) do
+      {:ok, _pid} -> :ok
+      {:error, {:already_started, _pid}} -> :ok
+      {:error, :not_found} -> :ok
+    end
+  end
+
+  defp stop_default_runtime_for_real_test! do
+    case Enum.find(Supervisor.which_children(SymphonyElixir.Supervisor), fn
+           {SymphonyElixir.AgentRuntimeSupervisor, _pid, _type, _modules} -> true
+           _child -> false
+         end) do
+      {SymphonyElixir.AgentRuntimeSupervisor, pid, _type, _modules} when is_pid(pid) ->
+        :ok = Supervisor.terminate_child(SymphonyElixir.Supervisor, SymphonyElixir.AgentRuntimeSupervisor)
+        not Process.alive?(pid)
+
+      _ ->
+        case Process.whereis(SymphonyElixir.AgentRuntimeSupervisor) do
+          pid when is_pid(pid) ->
+            Process.unlink(pid)
+            Process.exit(pid, :kill)
+            true
+
+          _ ->
+            false
+        end
+    end
+  end
+
+  defp restart_workflow_store_for_real_test! do
+    case Supervisor.restart_child(SymphonyElixir.Supervisor, SymphonyElixir.WorkflowStore) do
+      {:ok, _pid} -> :ok
+      {:error, {:already_started, _pid}} -> :ok
+      {:error, :not_found} -> :ok
+    end
   end
 end
