@@ -1054,27 +1054,6 @@ defmodule SymphonyElixir.CoreTest do
           sequenced_fetcher([{:ok, [issue]}, {:ok, [issue]}])
         )
 
-      assert_receive {:autonomous_gate_rejected, "top-level-r3", gate_pid, :ineligible_for_autonomous_dispatch},
-                     1_000
-
-      gate_ref = state.gates[issue.id].ref
-
-      state =
-        Orchestrator.handle_autonomous_gate_rejected_for_test(
-          state,
-          issue.id,
-          gate_pid,
-          :ineligible_for_autonomous_dispatch
-        )
-
-      assert_receive {:DOWN, ^gate_ref, :process, ^gate_pid, :normal}, 1_000
-
-      {:noreply, state} =
-        Orchestrator.handle_info(
-          {:DOWN, gate_ref, :process, gate_pid, :normal},
-          state
-        )
-
       refute_receive {:top_level_agent_runner_started, _}, 100
       refute File.exists?(hook_marker)
       refute File.exists?(Path.join(test_root, issue.identifier))
@@ -1115,7 +1094,7 @@ defmodule SymphonyElixir.CoreTest do
       | labels: ["Agent Eligible", "R3 — Sensitive", "None"]
     }
 
-    assert {:ok, ^ineligible_issue} =
+    assert {:skip, :ineligible} =
              Orchestrator.revalidate_issue_for_dispatch_for_test(stale_issue, fn [^issue_id] ->
                {:ok, [ineligible_issue]}
              end)
@@ -1222,17 +1201,7 @@ defmodule SymphonyElixir.CoreTest do
         fn ["orchestrator-r3"] -> {:ok, [refreshed_as_ineligible]} end
       )
 
-    assert_receive {:autonomous_gate_rejected, "orchestrator-r3", gate_pid, :ineligible_for_autonomous_dispatch},
-                   1_000
-
-    updated_state =
-      Orchestrator.handle_autonomous_gate_rejected_for_test(
-        updated_state,
-        initially_seen_as_eligible.id,
-        gate_pid,
-        :ineligible_for_autonomous_dispatch
-      )
-
+    assert updated_state.gates == %{}
     assert updated_state.running == %{}
     assert updated_state.claimed == MapSet.new()
     assert updated_state.retry_attempts == %{}
@@ -1240,7 +1209,7 @@ defmodule SymphonyElixir.CoreTest do
     refute_receive {:agent_runner_started, _}, 100
   end
 
-  test "Agent Eligible R3 issue is rejected by the gate without AgentRunner or retry" do
+  test "Agent Eligible R3 issue is rejected before gate, AgentRunner, or retry" do
     guarded_orchestrator_workflow!(max_concurrent_agents: 1)
     test_pid = self()
 
@@ -1264,17 +1233,6 @@ defmodule SymphonyElixir.CoreTest do
 
     updated_state =
       Orchestrator.choose_issues_for_test([issue], state, fn ["gate-r3"] -> {:ok, [issue]} end)
-
-    assert_receive {:autonomous_gate_rejected, "gate-r3", gate_pid, :ineligible_for_autonomous_dispatch},
-                   1_000
-
-    updated_state =
-      Orchestrator.handle_autonomous_gate_rejected_for_test(
-        updated_state,
-        issue.id,
-        gate_pid,
-        :ineligible_for_autonomous_dispatch
-      )
 
     assert updated_state.gates == %{}
     assert updated_state.running == %{}
@@ -1555,22 +1513,6 @@ defmodule SymphonyElixir.CoreTest do
             fn [^issue_id] -> {:ok, [issue]} end
           )
 
-        assert_receive {:autonomous_gate_rejected, ^issue_id, gate_pid, :ineligible_for_autonomous_dispatch}, 1_000
-        gate_ref = state.gates[issue.id].ref
-
-        state =
-          Orchestrator.handle_autonomous_gate_rejected_for_test(
-            state,
-            issue.id,
-            gate_pid,
-            :ineligible_for_autonomous_dispatch
-          )
-
-        assert_receive {:DOWN, ^gate_ref, :process, ^gate_pid, :normal}, 1_000
-
-        {:noreply, state} =
-          Orchestrator.handle_info({:DOWN, gate_ref, :process, gate_pid, :normal}, state)
-
         assert state.gates == %{}
         assert state.running == %{}
         assert state.claimed == MapSet.new()
@@ -1584,7 +1526,7 @@ defmodule SymphonyElixir.CoreTest do
     refute_receive {:agent_runner_started, _}, 100
   end
 
-  test "duplicate guarded candidates create only one eligibility gate" do
+  test "duplicate ineligible guarded candidates create no eligibility gate" do
     guarded_orchestrator_workflow!(max_concurrent_agents: 1)
     issue = guarded_integration_issue("duplicate-candidate", "R3 — Sensitive")
     {:ok, task_supervisor} = Task.Supervisor.start_link()
@@ -1601,9 +1543,7 @@ defmodule SymphonyElixir.CoreTest do
     issue_id = issue.id
     state = Orchestrator.choose_issues_for_test([issue, issue], state, fn [^issue_id] -> {:ok, [issue]} end)
 
-    assert map_size(state.gates) == 1
-    assert_receive {:autonomous_gate_rejected, ^issue_id, gate_pid, :ineligible_for_autonomous_dispatch}, 1_000
-    state = Orchestrator.handle_autonomous_gate_rejected_for_test(state, issue.id, gate_pid, :ineligible_for_autonomous_dispatch)
+    assert state.gates == %{}
     assert state.gates == %{}
     assert state.running == %{}
     assert state.retry_attempts == %{}
@@ -1707,7 +1647,8 @@ defmodule SymphonyElixir.CoreTest do
 
   test "gate rejection releases its reservation for the next eligible issue" do
     guarded_orchestrator_workflow!(max_concurrent_agents: 1)
-    rejected_issue = guarded_integration_issue("reservation-rejected", "R3 — Sensitive")
+    rejected_issue = guarded_integration_issue("reservation-rejected", "R1 — Low Risk")
+    rejected_issue_r3 = %{rejected_issue | labels: ["Agent Eligible", "R3 — Sensitive", "None"]}
     next_issue = guarded_integration_issue("reservation-next", "R1 — Low Risk")
     {:ok, task_supervisor} = Task.Supervisor.start_link()
 
@@ -1724,7 +1665,7 @@ defmodule SymphonyElixir.CoreTest do
       Orchestrator.choose_issues_for_test(
         [rejected_issue],
         state,
-        fn ["reservation-rejected"] -> {:ok, [rejected_issue]} end
+        sequenced_fetcher([{:ok, [rejected_issue]}, {:ok, [rejected_issue_r3]}])
       )
 
     assert_receive {:autonomous_gate_rejected, "reservation-rejected", gate_pid, :ineligible_for_autonomous_dispatch},
@@ -3602,9 +3543,10 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
-  test "real orchestrator authorization failure reaches the monitored DOWN path" do
+  test "real AgentRunner auth failure reaches monitored DOWN without auxiliary dependence" do
     test_pid = self()
     test_root = Path.join(System.tmp_dir!(), "symphony-real-auth-down-#{System.unique_integer([:positive])}")
+    codex_binary = Path.join(test_root, "fake-codex-auth")
     issue = guarded_integration_issue("real-auth-down", "R1 — Low Risk")
     previous_client = Application.get_env(:symphony_elixir, :linear_client_module)
     previous_fetcher = Application.get_env(:symphony_elixir, :core_test_linear_fetcher)
@@ -3617,7 +3559,24 @@ defmodule SymphonyElixir.CoreTest do
       File.rm_rf(test_root)
     end)
 
-    guarded_orchestrator_workflow!(workspace_root: test_root, codex_command: "/bin/false")
+    File.mkdir_p!(test_root)
+
+    File.write!(codex_binary, """
+    #!/bin/sh
+    count=0
+    while IFS= read -r line; do
+      count=$((count + 1))
+      case "$count" in
+        1) printf '%s\\n' '{"id":1,"result":{}}' ;;
+        2) printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-auth"}}}' ;;
+        3) printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-auth"}}}' ;;
+        4) printf '%s\\n' '{"method":"turn/failed","params":{"error":{"code":"unauthorized","message":"invalid api key"}}}' ; exit 0 ;;
+      esac
+    done
+    """)
+
+    File.chmod!(codex_binary, 0o755)
+    guarded_orchestrator_workflow!(workspace_root: test_root, codex_command: codex_binary)
     Application.put_env(:symphony_elixir, :linear_client_module, SymphonyElixir.CoreTest.FakeLinearClient)
 
     Application.put_env(:symphony_elixir, :core_test_linear_fetcher, fn
@@ -3628,12 +3587,14 @@ defmodule SymphonyElixir.CoreTest do
     Application.put_env(:symphony_elixir, :agent_runner_observer, fn observed_issue ->
       send(test_pid, {:real_agent_runner_invoked, observed_issue.id})
       Process.sleep(25)
-      exit({:shutdown, {:non_retryable, :codex_auth_failed}})
     end)
 
-    {orchestrator_pid, task_supervisor_name} = start_real_orchestrator!()
-    send(orchestrator_pid, :run_poll_cycle)
+    auxiliary_sink = self()
 
+    {orchestrator_pid, task_supervisor_name} =
+      start_real_orchestrator!(agent_non_retryable_recipient: auxiliary_sink)
+
+    send(orchestrator_pid, :run_poll_cycle)
     assert_receive {:real_agent_runner_invoked, "real-auth-down"}, 1_000
 
     running_entry =
@@ -3644,11 +3605,15 @@ defmodule SymphonyElixir.CoreTest do
         end
       end)
 
-    assert is_map(running_entry)
     down_ref = Process.monitor(running_entry.pid)
 
-    assert_receive {:DOWN, ^down_ref, :process, _pid, {:shutdown, {:non_retryable, :codex_auth_failed}}},
+    assert_receive {:agent_non_retryable, "real-auth-down", _agent_pid, {:codex_authentication_failed, {:turn_failed, _}}},
                    1_000
+
+    assert_receive {:DOWN, ^down_ref, :process, _pid, down_reason}, 1_000
+
+    assert {:shutdown, {:non_retryable, {:codex_authentication_failed, {:turn_failed, _}}}} =
+             down_reason
 
     state =
       eventually_value(fn ->
@@ -3657,22 +3622,24 @@ defmodule SymphonyElixir.CoreTest do
         if state.running == %{} and state.gates == %{} and state.claimed == MapSet.new() and
              state.retry_attempts == %{} do
           state
-        else
-          nil
         end
       end)
 
     assert is_struct(state, Orchestrator.State)
-    refute_receive {:agent_non_retryable, _, _, _}, 50
     assert Task.Supervisor.children(task_supervisor_name) == []
   end
 
-  test "real retry gate revalidation releases capacity for a second eligible issue" do
+  test "real retry gate is created, rejects gate-time R3, and releases capacity" do
     test_pid = self()
     test_root = Path.join(System.tmp_dir!(), "symphony-real-retry-capacity-#{System.unique_integer([:positive])}")
+    codex_binary = Path.join(test_root, "fake-codex-success")
     first_issue = guarded_integration_issue("real-retry-r3", "R1 — Low Risk")
     second_issue = guarded_integration_issue("real-retry-second", "R1 — Low Risk")
-    {:ok, issue_agent} = Agent.start_link(fn -> %{first: first_issue, second: second_issue, phase: :initial} end)
+    {:ok, invocation_counts} = Agent.start_link(fn -> %{} end)
+
+    {:ok, issue_agent} =
+      Agent.start_link(fn -> %{first: first_issue, second: second_issue, phase: :first, retry_calls: 0} end)
+
     previous_client = Application.get_env(:symphony_elixir, :linear_client_module)
     previous_fetcher = Application.get_env(:symphony_elixir, :core_test_linear_fetcher)
     previous_observer = Application.get_env(:symphony_elixir, :agent_runner_observer)
@@ -3681,31 +3648,53 @@ defmodule SymphonyElixir.CoreTest do
       restore_app_env(:linear_client_module, previous_client)
       restore_app_env(:core_test_linear_fetcher, previous_fetcher)
       restore_app_env(:agent_runner_observer, previous_observer)
+      if Process.alive?(invocation_counts), do: Agent.stop(invocation_counts)
       if Process.alive?(issue_agent), do: Agent.stop(issue_agent)
       File.rm_rf(test_root)
     end)
 
-    guarded_orchestrator_workflow!(workspace_root: test_root, codex_command: "/bin/false")
+    File.mkdir_p!(test_root)
+    write_fake_codex_success!(codex_binary)
+    guarded_orchestrator_workflow!(workspace_root: test_root, codex_command: "/bin/false", max_turns: 1)
     Application.put_env(:symphony_elixir, :linear_client_module, SymphonyElixir.CoreTest.FakeLinearClient)
 
     Application.put_env(:symphony_elixir, :core_test_linear_fetcher, fn
       :states, _states ->
         Agent.get(issue_agent, fn %{first: first, second: second, phase: phase} ->
-          {:ok, if(phase == :initial, do: [first, second], else: [second])}
+          {:ok, if(phase == :first or phase == :retry_gate, do: [first], else: [second])}
         end)
 
       :ids, ids ->
-        Agent.get(issue_agent, fn %{first: first, second: second} ->
-          {:ok, Enum.filter([first, second], &(&1.id in ids))}
-        end)
+        block_gate_lookup? =
+          Agent.get_and_update(issue_agent, fn %{phase: phase, retry_calls: retry_calls} = state ->
+            should_block = phase == :retry_gate and retry_calls >= 2
+            {should_block, %{state | retry_calls: retry_calls + 1}}
+          end)
+
+        if block_gate_lookup? do
+          send(test_pid, {:retry_gate_lookup_waiting, self()})
+
+          receive do
+            :release_retry_gate ->
+              Agent.get(issue_agent, fn %{first: first} ->
+                {:ok, [%{first | labels: ["Agent Eligible", "R3 — Sensitive", "None"]}]}
+              end)
+          end
+        else
+          Agent.get(issue_agent, fn %{first: first, second: second} ->
+            {:ok, Enum.filter([first, second], &(&1.id in ids))}
+          end)
+        end
     end)
 
     Application.put_env(:symphony_elixir, :agent_runner_observer, fn issue ->
+      Agent.update(invocation_counts, &Map.update(&1, issue.id, 1, fn count -> count + 1 end))
       send(test_pid, {:real_capacity_agent_runner, issue.id})
     end)
 
-    {orchestrator_pid, _task_supervisor_name} = start_real_orchestrator!()
+    {orchestrator_pid, task_supervisor_name} = start_real_orchestrator!()
     send(orchestrator_pid, :run_poll_cycle)
+    assert_receive {:real_capacity_agent_runner, "real-retry-r3"}, 1_000
 
     retry_entry =
       eventually_value(fn ->
@@ -3715,53 +3704,45 @@ defmodule SymphonyElixir.CoreTest do
         end
       end)
 
-    assert is_map(retry_entry)
+    Agent.update(issue_agent, &%{&1 | phase: :retry_gate, retry_calls: 0})
+    Process.send_after(orchestrator_pid, {:retry_issue, first_issue.id, retry_entry.retry_token}, 0)
 
-    Agent.update(issue_agent, fn state ->
-      %{state | first: %{first_issue | labels: ["Agent Eligible", "R3 — Sensitive", "None"]}, phase: :second}
-    end)
+    gate_entry =
+      eventually_value(fn ->
+        case :sys.get_state(orchestrator_pid).gates[first_issue.id] do
+          %{pid: pid} = entry when is_pid(pid) -> entry
+          _ -> nil
+        end
+      end)
 
-    send(orchestrator_pid, {:retry_issue, first_issue.id, retry_entry.retry_token})
+    assert_receive {:retry_gate_lookup_waiting, gate_lookup_pid}, 1_000
+    gate_ref = Process.monitor(gate_entry.pid)
+    Agent.update(issue_agent, &%{&1 | phase: :retry_gate, retry_calls: 3})
+    send(gate_lookup_pid, :release_retry_gate)
+
+    assert_receive {:DOWN, ^gate_ref, :process, _gate_pid, :normal}, 1_000
 
     assert eventually_value(fn ->
              state = :sys.get_state(orchestrator_pid)
 
-             if not Map.has_key?(state.retry_attempts, first_issue.id) and
-                  not MapSet.member?(state.claimed, first_issue.id) do
-               true
-             end
+             state.running == %{} and state.gates == %{} and state.claimed == MapSet.new() and
+               state.retry_attempts == %{}
            end)
 
+    assert Agent.get(invocation_counts, &Map.get(&1, first_issue.id, 0)) == 1
+    guarded_orchestrator_workflow!(workspace_root: test_root, codex_command: codex_binary, max_turns: 1)
+    Agent.update(issue_agent, &%{&1 | phase: :second})
     send(orchestrator_pid, :run_poll_cycle)
-    assert is_map(GenServer.call(orchestrator_pid, :snapshot, 1_000))
+    assert_receive {:real_capacity_agent_runner, "real-retry-second"}, 1_000
 
     assert eventually_value(fn ->
              state = :sys.get_state(orchestrator_pid)
 
-             if not Map.has_key?(state.gates, first_issue.id) and
-                  not Map.has_key?(state.running, first_issue.id) and
-                  not MapSet.member?(state.claimed, first_issue.id) do
-               true
-             end
+             state.max_concurrent_agents == 1 and
+               (Map.has_key?(state.running, second_issue.id) or Map.has_key?(state.gates, second_issue.id))
            end)
 
-    send(orchestrator_pid, :run_poll_cycle)
-    assert is_map(GenServer.call(orchestrator_pid, :snapshot, 1_000))
-
-    assert eventually_value(fn ->
-             state = :sys.get_state(orchestrator_pid)
-             Map.has_key?(state.gates, second_issue.id) or Map.has_key?(state.running, second_issue.id)
-           end)
-
-    second_issue_id = second_issue.id
-    assert_receive {:real_capacity_agent_runner, ^second_issue_id}, 1_000
-
-    state = :sys.get_state(orchestrator_pid)
-    refute Map.has_key?(state.gates, first_issue.id)
-    refute Map.has_key?(state.running, first_issue.id)
-    refute Map.has_key?(state.retry_attempts, first_issue.id)
-    assert Map.has_key?(state.gates, second_issue.id) or Map.has_key?(state.running, second_issue.id)
-    assert state.max_concurrent_agents == 1
+    assert Task.Supervisor.children(task_supervisor_name) != []
   end
 
   test "real orchestrator rejects initial R3 before any worker state or workspace" do
@@ -3882,6 +3863,24 @@ defmodule SymphonyElixir.CoreTest do
     )
   end
 
+  defp write_fake_codex_success!(path) do
+    File.write!(path, """
+    #!/bin/sh
+    count=0
+    while IFS= read -r line; do
+      count=$((count + 1))
+      case "$count" in
+        1) printf '%s\\n' '{"id":1,"result":{}}' ;;
+        2) printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-success"}}}' ;;
+        3) printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-success"}}}' ;;
+        4) printf '%s\\n' '{"method":"turn/completed"}' ; exit 0 ;;
+      esac
+    done
+    """)
+
+    File.chmod!(path, 0o755)
+  end
+
   defp guarded_integration_issue(issue_id, risk_label) do
     %Issue{
       id: issue_id,
@@ -3907,7 +3906,7 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
-  defp start_real_orchestrator! do
+  defp start_real_orchestrator!(orchestrator_opts \\ []) do
     suffix = System.unique_integer([:positive])
     task_supervisor_name = Module.concat(__MODULE__, "RealTaskSupervisor#{suffix}")
     orchestrator_name = Module.concat(__MODULE__, "RealOrchestrator#{suffix}")
@@ -3915,7 +3914,12 @@ defmodule SymphonyElixir.CoreTest do
     {:ok, _task_supervisor_pid} = Task.Supervisor.start_link(name: task_supervisor_name)
 
     {:ok, orchestrator_pid} =
-      Orchestrator.start_link(name: orchestrator_name, task_supervisor: task_supervisor_name)
+      Orchestrator.start_link(
+        Keyword.merge(
+          [name: orchestrator_name, task_supervisor: task_supervisor_name],
+          orchestrator_opts
+        )
+      )
 
     on_exit(fn ->
       if Process.alive?(orchestrator_pid) do

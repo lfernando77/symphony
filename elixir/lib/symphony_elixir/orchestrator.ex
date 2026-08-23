@@ -43,7 +43,8 @@ defmodule SymphonyElixir.Orchestrator do
       retry_attempts: %{},
       eligibility_refresh_failures: %{},
       codex_totals: nil,
-      codex_rate_limits: nil
+      codex_rate_limits: nil,
+      agent_non_retryable_recipient: nil
     ]
   end
 
@@ -68,6 +69,7 @@ defmodule SymphonyElixir.Orchestrator do
           tick_timer_ref: nil,
           tick_token: nil,
           task_supervisor: Keyword.get(opts, :task_supervisor, SymphonyElixir.TaskSupervisor),
+          agent_non_retryable_recipient: Keyword.get(opts, :agent_non_retryable_recipient),
           codex_totals: @empty_codex_totals,
           codex_rate_limits: nil
         }
@@ -1206,6 +1208,10 @@ defmodule SymphonyElixir.Orchestrator do
 
         {:skip, refreshed_issue}
 
+      {:skip, reason} ->
+        Logger.info("Skipping dispatch after failed autonomous eligibility check: #{issue_context(issue)} reason=#{inspect(reason)}")
+        {:skip, reason}
+
       {:error, reason} ->
         Logger.warning("Skipping dispatch; issue refresh failed for #{issue_context(issue)}: #{inspect(reason)}")
         {:error, reason}
@@ -1235,7 +1241,14 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp spawn_autonomous_gate(%State{} = state, issue, attempt, recipient, worker_host, issue_fetcher) do
     case Task.Supervisor.start_child(state.task_supervisor, fn ->
-           run_autonomous_gate(issue, recipient, attempt, worker_host, issue_fetcher)
+           run_autonomous_gate(
+             issue,
+             recipient,
+             attempt,
+             worker_host,
+             issue_fetcher,
+             state.agent_non_retryable_recipient
+           )
          end) do
       {:ok, pid} ->
         ref = Process.monitor(pid)
@@ -1293,7 +1306,14 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp run_autonomous_gate(issue, recipient, attempt, worker_host, issue_fetcher) do
+  defp run_autonomous_gate(
+         issue,
+         recipient,
+         attempt,
+         worker_host,
+         issue_fetcher,
+         agent_non_retryable_recipient
+       ) do
     case confirm_autonomous_gate(issue, issue_fetcher) do
       {:ok, refreshed_issue} ->
         send(recipient, {:autonomous_gate_passed, issue.id, self(), refreshed_issue, attempt, worker_host})
@@ -1303,7 +1323,8 @@ defmodule SymphonyElixir.Orchestrator do
           recipient,
           attempt: attempt,
           worker_host: worker_host,
-          issue_state_fetcher: issue_fetcher
+          issue_state_fetcher: issue_fetcher,
+          non_retryable_recipient: agent_non_retryable_recipient
         )
         |> exit_non_retryable_result()
 
@@ -1348,6 +1369,7 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp non_retryable_agent_reason?(:ineligible_for_autonomous_dispatch), do: true
   defp non_retryable_agent_reason?({:eligibility_unconfirmed, _reason}), do: true
+  defp non_retryable_agent_reason?({:codex_authentication_failed, _reason}), do: true
   defp non_retryable_agent_reason?(_reason), do: false
 
   defp revalidate_issue_for_dispatch(%Issue{id: issue_id}, issue_fetcher, terminal_states)
@@ -1367,17 +1389,13 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp revalidate_guarded_issue(issue_id, issue_fetcher, terminal_states) do
-    case AutonomousEligibility.fetch_current(issue_id, issue_fetcher) do
+  defp revalidate_guarded_issue(issue_id, issue_fetcher, _terminal_states) do
+    case AutonomousEligibility.confirm_current(%Issue{id: issue_id}, Config.settings!().tracker, issue_fetcher) do
       {:ok, %Issue{} = refreshed_issue} ->
-        if retry_candidate_issue?(refreshed_issue, terminal_states) do
-          {:ok, refreshed_issue}
-        else
-          {:skip, refreshed_issue}
-        end
+        {:ok, refreshed_issue}
 
-      {:error, {:eligibility_unconfirmed, :issue_not_found}} ->
-        {:skip, :missing}
+      {:error, :ineligible_for_autonomous_dispatch} ->
+        {:skip, :ineligible}
 
       {:error, reason} ->
         {:error, reason}

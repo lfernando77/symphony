@@ -31,13 +31,20 @@ defmodule SymphonyElixir.AgentRunner do
       :ok ->
         :ok
 
-      {:error, reason} = result ->
-        if non_retryable_failure?(reason) do
-          notify_non_retryable(codex_update_recipient, issue, reason)
-          result
-        else
-          Logger.error("Agent run failed for #{issue_context(issue)}: #{inspect(reason)}")
-          raise RuntimeError, "Agent run failed for #{issue_context(issue)}: #{inspect(reason)}"
+      {:error, reason} ->
+        case non_retryable_failure_reason(reason) do
+          {:ok, typed_reason} ->
+            notify_non_retryable(
+              Keyword.get(opts, :non_retryable_recipient) || codex_update_recipient,
+              issue,
+              typed_reason
+            )
+
+            {:error, typed_reason}
+
+          :error ->
+            Logger.error("Agent run failed for #{issue_context(issue)}: #{inspect(reason)}")
+            raise RuntimeError, "Agent run failed for #{issue_context(issue)}: #{inspect(reason)}"
         end
     end
   end
@@ -97,6 +104,47 @@ defmodule SymphonyElixir.AgentRunner do
   defp non_retryable_failure?(:ineligible_for_autonomous_dispatch), do: true
   defp non_retryable_failure?({:eligibility_unconfirmed, _reason}), do: true
   defp non_retryable_failure?(_reason), do: false
+
+  defp non_retryable_failure_reason(reason) do
+    cond do
+      non_retryable_failure?(reason) -> {:ok, reason}
+      codex_authentication_failure?(reason) -> {:ok, {:codex_authentication_failed, reason}}
+      true -> :error
+    end
+  end
+
+  defp codex_authentication_failure?({:turn_failed, %{"error" => error}})
+       when is_map(error) do
+    auth_failure_value?(Map.get(error, "code")) or
+      auth_failure_value?(Map.get(error, "type")) or
+      auth_failure_message?(Map.get(error, "message"))
+  end
+
+  defp codex_authentication_failure?(_reason), do: false
+
+  defp auth_failure_value?(value) when is_binary(value) do
+    normalized = String.downcase(String.trim(value))
+
+    normalized in [
+      "401",
+      "unauthorized",
+      "authentication_error",
+      "invalid_api_key",
+      "auth_failed"
+    ]
+  end
+
+  defp auth_failure_value?(_value), do: false
+
+  defp auth_failure_message?(message) when is_binary(message) do
+    normalized = String.downcase(message)
+
+    String.contains?(normalized, "authentication") or
+      String.contains?(normalized, "unauthorized") or
+      String.contains?(normalized, "invalid api key")
+  end
+
+  defp auth_failure_message?(_message), do: false
 
   defp notify_non_retryable(recipient, %Issue{id: issue_id}, reason)
        when is_pid(recipient) and is_binary(issue_id) do
