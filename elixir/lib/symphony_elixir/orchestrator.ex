@@ -334,7 +334,11 @@ defmodule SymphonyElixir.Orchestrator do
       |> reconcile_blocked_issues()
 
     with :ok <- Config.validate!(),
-         {:ok, issues} <- Tracker.fetch_issues_by_states(Config.settings!().tracker.active_states),
+         {:ok, issues} <-
+           AutonomousEligibility.safe_fetch(
+             &Tracker.fetch_issues_by_states/1,
+             Config.settings!().tracker.active_states
+           ),
          true <- available_slots(state) > 0 do
       choose_issues(issues, state)
     else
@@ -403,24 +407,26 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp refresh_running_issue_snapshot(%State{} = state, running_ids, issue_fetcher) do
-    case issue_fetcher.(running_ids) do
+    case AutonomousEligibility.safe_fetch(issue_fetcher, running_ids) do
       {:ok, issues} when is_list(issues) ->
-        if Enum.all?(issues, &match?(%Issue{}, &1)) do
-          state = clear_eligibility_refresh_failures(state, running_ids)
+        if Enum.all?(issues, &AutonomousEligibility.valid_issue_shape?/1) do
           state = reconcile_autonomous_eligibility(state, issues)
 
           issues
           |> reconcile_running_issue_states(state, active_state_set(), terminal_state_set())
           |> reconcile_missing_running_issue_ids(running_ids, issues)
         else
-          fail_closed_autonomous_refresh(state, :malformed_tracker_response)
+          fail_closed_autonomous_refresh(
+            state,
+            {:eligibility_unconfirmed, :malformed_tracker_response}
+          )
         end
 
       {:error, reason} ->
-        fail_closed_autonomous_refresh(state, {:tracker_lookup_failed, reason})
+        fail_closed_autonomous_refresh(state, reason)
 
       _unexpected ->
-        fail_closed_autonomous_refresh(state, :malformed_tracker_response)
+        fail_closed_autonomous_refresh(state, {:eligibility_unconfirmed, :malformed_tracker_response})
     end
   end
 
@@ -441,7 +447,7 @@ defmodule SymphonyElixir.Orchestrator do
     case Map.get(state.running, issue_id) do
       %{autonomous: true} ->
         if AutonomousEligibility.authoritative_dispatchable?(issue, tracker_settings) do
-          state
+          clear_eligibility_refresh_failures(state, [issue_id])
         else
           Logger.warning("Stopping autonomous agent after eligibility changed: issue_id=#{issue_id}")
           terminate_running_issue(state, issue_id, false)
@@ -1052,13 +1058,14 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp should_dispatch_issue?(
          %Issue{} = issue,
-         %State{running: running, claimed: claimed, blocked: blocked} = state,
+         %State{running: running, claimed: claimed, blocked: blocked, gates: gates} = state,
          active_states,
          terminal_states
        ) do
     candidate_issue?(issue, active_states, terminal_states) and
       !MapSet.member?(claimed, issue.id) and
       !Map.has_key?(running, issue.id) and
+      !Map.has_key?(gates || %{}, issue.id) and
       !Map.has_key?(blocked, issue.id) and
       available_slots(state) > 0 and
       state_slots_available?(issue, running) and
@@ -1195,6 +1202,14 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp spawn_issue_on_worker_host(%State{} = state, issue, attempt, recipient, worker_host, issue_fetcher) do
+    if AutonomousEligibility.enforced?(Config.settings!().tracker) do
+      spawn_autonomous_gate(state, issue, attempt, recipient, worker_host, issue_fetcher)
+    else
+      spawn_unrestricted_agent(state, issue, attempt, recipient, worker_host)
+    end
+  end
+
+  defp spawn_autonomous_gate(%State{} = state, issue, attempt, recipient, worker_host, issue_fetcher) do
     case Task.Supervisor.start_child(state.task_supervisor, fn ->
            run_autonomous_gate(issue, recipient, attempt, worker_host, issue_fetcher)
          end) do
@@ -1221,6 +1236,36 @@ defmodule SymphonyElixir.Orchestrator do
       {:error, reason} ->
         Logger.error("Unable to spawn eligibility gate for #{issue_context(issue)}: #{inspect(reason)}")
         release_issue_claim(state, issue.id)
+    end
+  end
+
+  defp spawn_unrestricted_agent(%State{} = state, issue, attempt, recipient, worker_host) do
+    case Task.Supervisor.start_child(state.task_supervisor, fn ->
+           AgentRunner.run(issue, recipient, attempt: attempt, worker_host: worker_host)
+         end) do
+      {:ok, pid} ->
+        ref = Process.monitor(pid)
+
+        Logger.info("Dispatching issue to agent: #{issue_context(issue)} pid=#{inspect(pid)} attempt=#{inspect(attempt)} worker_host=#{worker_host || "local"}")
+
+        %{
+          state
+          | running: Map.put(state.running, issue.id, running_entry(issue, pid, ref, worker_host, attempt, false)),
+            claimed: MapSet.put(state.claimed, issue.id),
+            retry_attempts: Map.delete(state.retry_attempts, issue.id)
+        }
+
+      {:error, reason} ->
+        Logger.error("Unable to spawn agent for #{issue_context(issue)}: #{inspect(reason)}")
+        next_attempt = if is_integer(attempt), do: attempt + 1, else: nil
+
+        schedule_issue_retry(state, issue.id, next_attempt, %{
+          identifier: issue.identifier,
+          issue_url: issue.url,
+          error: "failed to spawn agent: #{inspect(reason)}",
+          worker_host: worker_host,
+          issue: issue
+        })
     end
   end
 
@@ -1258,25 +1303,10 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp revalidate_issue_for_dispatch(%Issue{id: issue_id}, issue_fetcher, terminal_states)
        when is_binary(issue_id) and is_function(issue_fetcher, 1) do
-    case AutonomousEligibility.fetch_current(issue_id, issue_fetcher) do
-      {:ok, %Issue{} = refreshed_issue} ->
-        if retry_candidate_issue?(refreshed_issue, terminal_states) do
-          {:ok, refreshed_issue}
-        else
-          {:skip, refreshed_issue}
-        end
-
-      {:error, :malformed_tracker_response} ->
-        {:error, :malformed_tracker_response}
-
-      {:error, :issue_not_found} ->
-        {:skip, :missing}
-
-      {:error, {:tracker_lookup_failed, reason}} ->
-        {:error, {:tracker_lookup_failed, reason}}
-
-      {:error, reason} ->
-        {:error, reason}
+    if AutonomousEligibility.enforced?(Config.settings!().tracker) do
+      revalidate_guarded_issue(issue_id, issue_fetcher, terminal_states)
+    else
+      revalidate_unrestricted_issue(issue_id, issue_fetcher, terminal_states)
     end
   end
 
@@ -1285,6 +1315,43 @@ defmodule SymphonyElixir.Orchestrator do
       {:ok, issue}
     else
       {:skip, issue}
+    end
+  end
+
+  defp revalidate_guarded_issue(issue_id, issue_fetcher, terminal_states) do
+    case AutonomousEligibility.fetch_current(issue_id, issue_fetcher) do
+      {:ok, %Issue{} = refreshed_issue} ->
+        if retry_candidate_issue?(refreshed_issue, terminal_states) do
+          {:ok, refreshed_issue}
+        else
+          {:skip, refreshed_issue}
+        end
+
+      {:error, {:eligibility_unconfirmed, :issue_not_found}} ->
+        {:skip, :missing}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp revalidate_unrestricted_issue(issue_id, issue_fetcher, terminal_states) do
+    case AutonomousEligibility.safe_fetch(issue_fetcher, [issue_id]) do
+      {:ok, [%Issue{id: ^issue_id} = refreshed_issue | _]} ->
+        if retry_candidate_issue?(refreshed_issue, terminal_states) do
+          {:ok, refreshed_issue}
+        else
+          {:skip, refreshed_issue}
+        end
+
+      {:ok, []} ->
+        {:skip, :missing}
+
+      {:ok, _unexpected} ->
+        {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -1387,13 +1454,26 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_retry_issue_with_fetcher(%State{} = state, issue_id, attempt, metadata, issue_fetcher) do
-    case AutonomousEligibility.fetch_current(issue_id, issue_fetcher) do
+    case fetch_current_for_retry(issue_id, issue_fetcher) do
       {:ok, %Issue{} = issue} ->
         handle_retry_issue_lookup(issue, state, issue_id, attempt, metadata, issue_fetcher)
 
       {:error, reason} ->
         Logger.warning("Retry eligibility lookup failed; dropping retry for issue_id=#{issue_id} issue_identifier=#{metadata[:identifier] || issue_id}: #{inspect(reason)}")
         {:noreply, release_issue_claim(state, issue_id)}
+    end
+  end
+
+  defp fetch_current_for_retry(issue_id, issue_fetcher) do
+    if AutonomousEligibility.enforced?(Config.settings!().tracker) do
+      AutonomousEligibility.fetch_current(issue_id, issue_fetcher)
+    else
+      case AutonomousEligibility.safe_fetch(issue_fetcher, [issue_id]) do
+        {:ok, [%Issue{id: ^issue_id} = issue | _]} -> {:ok, issue}
+        {:ok, []} -> {:error, :issue_not_found}
+        {:ok, _unexpected} -> {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 
@@ -1503,7 +1583,8 @@ defmodule SymphonyElixir.Orchestrator do
          Map.merge(metadata, %{
            identifier: issue.identifier,
            error: "no available orchestrator slots"
-         })
+         }),
+         issue_fetcher
        )}
     end
   end
@@ -1648,7 +1729,7 @@ defmodule SymphonyElixir.Orchestrator do
   defp available_slots(%State{} = state) do
     max(
       (state.max_concurrent_agents || Config.settings!().agent.max_concurrent_agents) -
-        map_size(state.running) + map_size(state.gates || %{}),
+        (map_size(state.running) + map_size(state.gates || %{})),
       0
     )
   end

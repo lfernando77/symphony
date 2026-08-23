@@ -81,6 +81,16 @@ defmodule SymphonyElixir.AutonomousEligibilityTest do
            })
   end
 
+  test "safe_fetch wraps tracker exceptions as eligibility-unconfirmed" do
+    assert {:error, {:eligibility_unconfirmed, {:tracker_exception, %RuntimeError{}}}} =
+             AutonomousEligibility.safe_fetch(fn _issue_ids -> raise "tracker unavailable" end, ["issue-1"])
+  end
+
+  test "safe_fetch wraps malformed tracker responses as eligibility-unconfirmed" do
+    assert {:error, {:eligibility_unconfirmed, :malformed_tracker_response}} =
+             AutonomousEligibility.safe_fetch(fn _issue_ids -> %{unexpected: true} end, ["issue-1"])
+  end
+
   defp allowed?(issue), do: AutonomousEligibility.allowed?(issue, @tracker)
 
   defp base_issue do

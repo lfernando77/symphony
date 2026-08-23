@@ -1075,6 +1075,23 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
+  test "runner tracker exception is typed fail-closed before workspace creation" do
+    test_root = Path.join(System.tmp_dir!(), "symphony-elixir-exception-runner")
+    File.rm_rf!(test_root)
+
+    try do
+      guarded_orchestrator_workflow!(workspace_root: test_root, max_concurrent_agents: 1)
+      issue = guarded_integration_issue("runner-lookup-exception", "R1 — Low Risk")
+
+      assert {:error, {:eligibility_unconfirmed, {:tracker_exception, %RuntimeError{}}}} =
+               AgentRunner.run(issue, nil, issue_state_fetcher: fn _issue_ids -> raise "tracker unavailable" end)
+
+      refute File.exists?(Path.join(test_root, issue.identifier))
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "orchestrator rejects a refreshed R3 issue before active state or retry state" do
     guarded_orchestrator_workflow!(max_concurrent_agents: 1)
     test_pid = self()
@@ -1326,7 +1343,7 @@ defmodule SymphonyElixir.CoreTest do
         sequenced_fetcher([{:ok, [issue]}, {:ok, [%{id: issue.id, state: "Ready"}]}])
       )
 
-    assert_receive {:autonomous_gate_rejected, "gate-malformed", gate_pid, :malformed_tracker_response},
+    assert_receive {:autonomous_gate_rejected, "gate-malformed", gate_pid, {:eligibility_unconfirmed, :malformed_tracker_response}},
                    1_000
 
     updated_state =
@@ -1334,7 +1351,7 @@ defmodule SymphonyElixir.CoreTest do
         updated_state,
         issue.id,
         gate_pid,
-        :malformed_tracker_response
+        {:eligibility_unconfirmed, :malformed_tracker_response}
       )
 
     assert updated_state.gates == %{}
@@ -1342,6 +1359,128 @@ defmodule SymphonyElixir.CoreTest do
     assert updated_state.retry_attempts == %{}
     assert Task.Supervisor.children(task_supervisor) == []
     refute_receive {:agent_runner_started, _}, 100
+  end
+
+  test "concurrency one starts only one gate and one AgentRunner for two candidates" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    test_pid = self()
+
+    Application.put_env(:symphony_elixir, :agent_runner_observer, fn issue ->
+      send(test_pid, {:concurrency_agent_started, self(), issue.id})
+
+      receive do
+        :release_concurrency_agent -> :ok
+      end
+    end)
+
+    on_exit(fn -> Application.delete_env(:symphony_elixir, :agent_runner_observer) end)
+
+    first_issue = guarded_integration_issue("concurrency-first", "R1 — Low Risk")
+    second_issue = guarded_integration_issue("concurrency-second", "R1 — Low Risk")
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+    state = %Orchestrator.State{
+      task_supervisor: task_supervisor,
+      max_concurrent_agents: 1,
+      running: %{},
+      claimed: MapSet.new(),
+      blocked: %{},
+      retry_attempts: %{}
+    }
+
+    fetcher = fn [issue_id] ->
+      issue = if issue_id == first_issue.id, do: first_issue, else: second_issue
+      {:ok, [issue]}
+    end
+
+    updated_state = Orchestrator.choose_issues_for_test([first_issue, second_issue], state, fetcher)
+
+    assert map_size(updated_state.gates) == 1
+    assert Map.has_key?(updated_state.gates, first_issue.id)
+    refute Orchestrator.should_dispatch_issue_for_test(second_issue, updated_state)
+    assert_receive {:concurrency_agent_started, agent_pid, "concurrency-first"}, 1_000
+    refute_receive {:concurrency_agent_started, _, _}, 100
+
+    send(agent_pid, :release_concurrency_agent)
+    assert :ok = Task.Supervisor.terminate_child(task_supervisor, agent_pid)
+  end
+
+  test "pending gate blocks a second candidate and a retry gate" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    pending_issue = guarded_integration_issue("pending-gate", "R1 — Low Risk")
+    second_issue = guarded_integration_issue("pending-second", "R1 — Low Risk")
+
+    state = %Orchestrator.State{
+      max_concurrent_agents: 1,
+      gates: %{pending_issue.id => %{pid: self(), ref: make_ref()}},
+      running: %{},
+      claimed: MapSet.new([second_issue.id]),
+      blocked: %{},
+      retry_attempts: %{}
+    }
+
+    refute Orchestrator.should_dispatch_issue_for_test(second_issue, state)
+
+    retry_state =
+      Orchestrator.handle_retry_issue_for_test(
+        state,
+        second_issue.id,
+        1,
+        %{identifier: second_issue.identifier, error: "retry"},
+        fn ["pending-second"] -> {:ok, [second_issue]} end
+      )
+
+    assert retry_state.gates == state.gates
+    assert map_size(retry_state.retry_attempts) == 1
+    refute Map.has_key?(retry_state.gates, second_issue.id)
+    Process.cancel_timer(retry_state.retry_attempts[second_issue.id].timer_ref)
+  end
+
+  test "gate rejection releases its reservation for the next eligible issue" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    rejected_issue = guarded_integration_issue("reservation-rejected", "R3 — Sensitive")
+    next_issue = guarded_integration_issue("reservation-next", "R1 — Low Risk")
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+    state = %Orchestrator.State{
+      task_supervisor: task_supervisor,
+      max_concurrent_agents: 1,
+      running: %{},
+      claimed: MapSet.new(),
+      blocked: %{},
+      retry_attempts: %{}
+    }
+
+    rejected_state =
+      Orchestrator.choose_issues_for_test(
+        [rejected_issue],
+        state,
+        fn ["reservation-rejected"] -> {:ok, [rejected_issue]} end
+      )
+
+    assert_receive {:autonomous_gate_rejected, "reservation-rejected", gate_pid, :ineligible_for_autonomous_dispatch},
+                   1_000
+
+    released_state =
+      Orchestrator.handle_autonomous_gate_rejected_for_test(
+        rejected_state,
+        rejected_issue.id,
+        gate_pid,
+        :ineligible_for_autonomous_dispatch
+      )
+
+    assert released_state.gates == %{}
+
+    next_state =
+      Orchestrator.choose_issues_for_test(
+        [next_issue],
+        released_state,
+        fn ["reservation-next"] -> {:ok, [next_issue]} end
+      )
+
+    assert map_size(next_state.gates) == 1
+    assert Map.has_key?(next_state.gates, next_issue.id)
+    Task.Supervisor.terminate_child(task_supervisor, next_state.gates[next_issue.id].pid)
   end
 
   test "active autonomous issue that becomes R3 is stopped without retry" do
@@ -1421,7 +1560,7 @@ defmodule SymphonyElixir.CoreTest do
       retry_attempts: %{}
     }
 
-    fetcher = fn ["refresh-fails"] -> {:error, :tracker_unavailable} end
+    fetcher = fn ["refresh-fails"] -> raise "tracker unavailable" end
     state = Orchestrator.reconcile_running_issues_for_test(state, fetcher)
     assert state.eligibility_refresh_failures[issue.id].count == 1
     state = Orchestrator.reconcile_running_issues_for_test(state, fetcher)
@@ -1432,6 +1571,51 @@ defmodule SymphonyElixir.CoreTest do
     refute MapSet.member?(state.claimed, issue.id)
     refute Map.has_key?(state.retry_attempts, issue.id)
     refute Process.alive?(worker_pid)
+  end
+
+  test "successful confirmed eligible refresh resets the failure counter" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+    issue = guarded_integration_issue("refresh-resets", "R1 — Low Risk")
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+    {:ok, worker_pid} =
+      Task.Supervisor.start_child(task_supervisor, fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    ref = Process.monitor(worker_pid)
+
+    state = %Orchestrator.State{
+      task_supervisor: task_supervisor,
+      max_concurrent_agents: 1,
+      running: %{
+        issue.id => %{
+          pid: worker_pid,
+          ref: ref,
+          identifier: issue.identifier,
+          issue: issue,
+          autonomous: true,
+          started_at: DateTime.utc_now()
+        }
+      },
+      claimed: MapSet.new([issue.id]),
+      blocked: %{},
+      retry_attempts: %{},
+      eligibility_refresh_failures: %{issue.id => %{count: 2, reason: :prior_failure}}
+    }
+
+    state =
+      Orchestrator.reconcile_running_issues_for_test(
+        state,
+        fn ["refresh-resets"] -> {:ok, [issue]} end
+      )
+
+    assert state.eligibility_refresh_failures == %{}
+    assert Map.has_key?(state.running, issue.id)
+    send(worker_pid, :stop)
+    assert :ok = Task.Supervisor.terminate_child(task_supervisor, worker_pid)
   end
 
   test "orchestrator reaches AgentRunner exactly once for an eligible R1 issue" do
@@ -1480,6 +1664,9 @@ defmodule SymphonyElixir.CoreTest do
     assert MapSet.member?(updated_state.claimed, issue.id)
     assert updated_state.retry_attempts == %{}
     assert Task.Supervisor.children(task_supervisor) == [worker_pid]
+
+    second_issue = guarded_integration_issue("orchestrator-r1-second", "R1 — Low Risk")
+    refute Orchestrator.should_dispatch_issue_for_test(second_issue, updated_state)
 
     send(worker_pid, :release_agent_runner)
     assert :ok = Task.Supervisor.terminate_child(task_supervisor, worker_pid)
@@ -1543,7 +1730,7 @@ defmodule SymphonyElixir.CoreTest do
         issue_id,
         1,
         %{identifier: "NEM-LOOKUP", error: "agent exited"},
-        fn ["lookup-error"] -> {:error, :tracker_unavailable} end
+        fn ["lookup-error"] -> raise "tracker unavailable" end
       )
 
     refute_receive {:agent_runner_started, _}, 100

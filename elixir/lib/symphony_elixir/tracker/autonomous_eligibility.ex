@@ -13,6 +13,8 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   @development_automation_project "development-automation-725d5477b053"
   @nembra_team_id "f63d6703-f022-4a7b-951f-4ad88aa93714"
 
+  @type eligibility_error :: {:eligibility_unconfirmed, term()}
+
   @spec enforced?(map()) :: boolean()
   def enforced?(tracker_settings) when is_map(tracker_settings) do
     normalize(Map.get(tracker_settings, :kind)) == "linear" and
@@ -57,14 +59,10 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
       when is_binary(issue_id) and is_map(tracker_settings) and is_function(issue_fetcher, 1) do
     case safe_fetch(issue_fetcher, [issue_id]) do
       {:ok, [%Issue{id: ^issue_id} = refreshed_issue]} ->
-        if authoritative_dispatchable?(refreshed_issue, tracker_settings) do
-          {:ok, refreshed_issue}
-        else
-          {:error, :ineligible_for_autonomous_dispatch}
-        end
+        confirm_issue_shape_and_eligibility(refreshed_issue, tracker_settings)
 
       {:ok, _unexpected} ->
-        {:error, :malformed_tracker_response}
+        {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
 
       {:error, reason} ->
         {:error, reason}
@@ -72,21 +70,69 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   end
 
   def confirm_current(_issue, _tracker_settings, _issue_fetcher),
-    do: {:error, :malformed_tracker_response}
+    do: {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
 
   @spec fetch_current(String.t(), ([String.t()] -> term())) ::
           {:ok, Issue.t()} | {:error, term()}
   def fetch_current(issue_id, issue_fetcher)
       when is_binary(issue_id) and is_function(issue_fetcher, 1) do
     case safe_fetch(issue_fetcher, [issue_id]) do
-      {:ok, [%Issue{id: ^issue_id} = issue]} -> {:ok, issue}
-      {:ok, []} -> {:error, :issue_not_found}
-      {:ok, _unexpected} -> {:error, :malformed_tracker_response}
-      {:error, reason} -> {:error, reason}
+      {:ok, [%Issue{id: ^issue_id} = issue]} ->
+        if complete_issue_shape?(issue) do
+          {:ok, issue}
+        else
+          {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+        end
+
+      {:ok, []} ->
+        {:error, {:eligibility_unconfirmed, :issue_not_found}}
+
+      {:ok, _unexpected} ->
+        {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  def fetch_current(_issue_id, _issue_fetcher), do: {:error, :malformed_tracker_response}
+  def fetch_current(_issue_id, _issue_fetcher),
+    do: {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+
+  @doc false
+  @spec safe_fetch(([String.t()] -> term()), [String.t()]) ::
+          {:ok, [Issue.t()]} | {:error, eligibility_error()}
+  def safe_fetch(issue_fetcher, issue_ids) when is_function(issue_fetcher, 1) and is_list(issue_ids) do
+    case issue_fetcher.(issue_ids) do
+      {:ok, issues} when is_list(issues) -> {:ok, issues}
+      {:error, reason} -> {:error, {:eligibility_unconfirmed, {:tracker_lookup_failed, reason}}}
+      _unexpected -> {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+    end
+  rescue
+    exception ->
+      {:error, {:eligibility_unconfirmed, {:tracker_exception, exception}}}
+  catch
+    kind, reason ->
+      {:error, {:eligibility_unconfirmed, {:tracker_throw, kind, reason}}}
+  end
+
+  def safe_fetch(_issue_fetcher, _issue_ids),
+    do: {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+
+  @doc false
+  @spec valid_issue_shape?(term()) :: boolean()
+  def valid_issue_shape?(issue), do: complete_issue_shape?(issue)
+
+  defp confirm_issue_shape_and_eligibility(issue, tracker_settings) do
+    if complete_issue_shape?(issue) do
+      if authoritative_dispatchable?(issue, tracker_settings) do
+        {:ok, issue}
+      else
+        {:error, :ineligible_for_autonomous_dispatch}
+      end
+    else
+      {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+    end
+  end
 
   @spec allowed?(Issue.t(), map()) :: boolean()
   def allowed?(%Issue{} = issue, tracker_settings) when is_map(tracker_settings) do
@@ -165,15 +211,19 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   defp normalize(value) when is_binary(value), do: value |> String.trim() |> String.downcase()
   defp normalize(_value), do: ""
 
-  defp safe_fetch(issue_fetcher, issue_ids) do
-    case issue_fetcher.(issue_ids) do
-      {:ok, issues} when is_list(issues) -> {:ok, issues}
-      {:error, reason} -> {:error, {:tracker_lookup_failed, reason}}
-      _unexpected -> {:error, :malformed_tracker_response}
-    end
-  rescue
-    _exception -> {:error, :tracker_lookup_failed}
-  catch
-    _kind, _reason -> {:error, :tracker_lookup_failed}
+  defp complete_issue_shape?(%Issue{
+         id: issue_id,
+         state: state,
+         project_slug: project_slug,
+         team_id: team_id,
+         labels: labels,
+         blocked_by: blocked_by,
+         dispatchable: dispatchable
+       }) do
+    is_binary(issue_id) and is_binary(state) and is_binary(project_slug) and
+      is_binary(team_id) and is_list(labels) and is_list(blocked_by) and
+      is_boolean(dispatchable)
   end
+
+  defp complete_issue_shape?(_issue), do: false
 end

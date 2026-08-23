@@ -95,9 +95,7 @@ defmodule SymphonyElixir.AgentRunner do
   end
 
   defp non_retryable_failure?(:ineligible_for_autonomous_dispatch), do: true
-  defp non_retryable_failure?(:malformed_tracker_response), do: true
-  defp non_retryable_failure?(:issue_not_found), do: true
-  defp non_retryable_failure?({:tracker_lookup_failed, _reason}), do: true
+  defp non_retryable_failure?({:eligibility_unconfirmed, _reason}), do: true
   defp non_retryable_failure?(_reason), do: false
 
   defp notify_non_retryable(recipient, %Issue{id: issue_id}, reason)
@@ -213,23 +211,39 @@ defmodule SymphonyElixir.AgentRunner do
   end
 
   defp continue_with_issue?(%Issue{id: issue_id} = issue, issue_state_fetcher) when is_binary(issue_id) do
-    case AutonomousEligibility.fetch_current(issue_id, issue_state_fetcher) do
-      {:ok, %Issue{} = refreshed_issue} ->
-        if active_issue_state?(refreshed_issue.state) and issue_routable?(refreshed_issue) do
-          {:continue, refreshed_issue}
-        else
-          {:done, refreshed_issue}
-        end
-
-      {:error, :issue_not_found} ->
-        {:done, issue}
-
-      {:error, reason} ->
-        {:error, reason}
+    if AutonomousEligibility.enforced?(Config.settings!().tracker) do
+      continue_with_guarded_issue?(issue, issue_id, issue_state_fetcher)
+    else
+      continue_with_unrestricted_issue?(issue, issue_id, issue_state_fetcher)
     end
   end
 
   defp continue_with_issue?(issue, _issue_state_fetcher), do: {:done, issue}
+
+  defp continue_with_guarded_issue?(issue, issue_id, issue_state_fetcher) do
+    case AutonomousEligibility.fetch_current(issue_id, issue_state_fetcher) do
+      {:ok, %Issue{} = refreshed_issue} -> continuation_result(issue, refreshed_issue)
+      {:error, {:eligibility_unconfirmed, :issue_not_found}} -> {:done, issue}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp continue_with_unrestricted_issue?(issue, issue_id, issue_state_fetcher) do
+    case AutonomousEligibility.safe_fetch(issue_state_fetcher, [issue_id]) do
+      {:ok, [%Issue{id: ^issue_id} = refreshed_issue]} -> continuation_result(issue, refreshed_issue)
+      {:ok, []} -> {:done, issue}
+      {:ok, _unexpected} -> {:error, {:eligibility_unconfirmed, :malformed_tracker_response}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp continuation_result(_issue, %Issue{} = refreshed_issue) do
+    if active_issue_state?(refreshed_issue.state) and issue_routable?(refreshed_issue) do
+      {:continue, refreshed_issue}
+    else
+      {:done, refreshed_issue}
+    end
+  end
 
   defp active_issue_state?(state_name) when is_binary(state_name) do
     normalized_state = normalize_issue_state(state_name)
