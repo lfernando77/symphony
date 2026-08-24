@@ -1133,6 +1133,7 @@ defmodule SymphonyElixir.Orchestrator do
        when is_binary(id) and is_binary(identifier) and is_binary(title) and is_binary(state_name) do
     Enum.all?([id, identifier, title, state_name], &present_string?/1) and
       issue_routable?(issue) and
+      authoritative_candidate_issue?(issue) and
       active_issue_state?(state_name, active_states) and
       !terminal_issue_state?(state_name, terminal_states)
   end
@@ -1142,6 +1143,23 @@ defmodule SymphonyElixir.Orchestrator do
   defp issue_routable?(%Issue{} = issue) do
     tracker_settings = Config.settings!().tracker
     Issue.routable?(issue, Map.get(tracker_settings, :required_labels, []))
+  end
+
+  defp authoritative_candidate_issue?(%Issue{} = issue) do
+    case Config.settings() do
+      {:ok, config} ->
+        tracker_settings = config.tracker
+
+        not AutonomousEligibility.guarded?(tracker_settings) or
+          AutonomousEligibility.authoritative_dispatchable?(issue, tracker_settings)
+
+      _ ->
+        false
+    end
+  rescue
+    _exception -> false
+  catch
+    _kind, _reason -> false
   end
 
   defp terminal_issue_state?(state_name, terminal_states) when is_binary(state_name) do

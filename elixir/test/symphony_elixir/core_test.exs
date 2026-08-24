@@ -974,7 +974,7 @@ defmodule SymphonyElixir.CoreTest do
     refute Map.has_key?(updated_state.retry_attempts, issue_id)
   end
 
-  test "authoritative dispatch gate rejects an Agent Eligible R3 issue before a worker can start" do
+  test "authoritative dispatch gate rejects an Agent Eligible R3 issue before dispatch state" do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_kind: "linear",
       tracker_project_slug: "development-automation-725d5477b053",
@@ -1002,9 +1002,16 @@ defmodule SymphonyElixir.CoreTest do
       blocked: %{}
     }
 
-    assert Orchestrator.should_dispatch_issue_for_test(issue, state)
-
+    refute Orchestrator.should_dispatch_issue_for_test(issue, state)
     refute AutonomousEligibility.authoritative_dispatchable?(issue, Config.settings!().tracker)
+
+    updated_state =
+      Orchestrator.choose_issues_for_test([issue], state, fn ["r3-dispatch-blocked"] -> {:ok, [issue]} end)
+
+    assert updated_state.gates == %{}
+    assert updated_state.running == %{}
+    assert updated_state.claimed == MapSet.new()
+    assert updated_state.retry_attempts == %{}
   end
 
   test "top-level guarded task path rejects a mis-scoped R3 issue without retry or side effects" do
@@ -1065,17 +1072,6 @@ defmodule SymphonyElixir.CoreTest do
       refute File.exists?(hook_marker)
       refute File.exists?(Path.join(test_root, issue.identifier))
 
-      assert_receive {:autonomous_gate_rejected, "top-level-r3", gate_pid, :ineligible_for_autonomous_dispatch},
-                     1_000
-
-      state =
-        Orchestrator.handle_autonomous_gate_rejected_for_test(
-          state,
-          issue.id,
-          gate_pid,
-          :ineligible_for_autonomous_dispatch
-        )
-
       assert state.gates == %{}
       assert state.running == %{}
       assert state.claimed == MapSet.new()
@@ -1113,7 +1109,7 @@ defmodule SymphonyElixir.CoreTest do
       | labels: ["Agent Eligible", "R3 — Sensitive", "None"]
     }
 
-    assert {:ok, ^ineligible_issue} =
+    assert {:skip, ^ineligible_issue} =
              Orchestrator.revalidate_issue_for_dispatch_for_test(stale_issue, fn [^issue_id] ->
                {:ok, [ineligible_issue]}
              end)
@@ -1220,17 +1216,6 @@ defmodule SymphonyElixir.CoreTest do
         fn ["orchestrator-r3"] -> {:ok, [refreshed_as_ineligible]} end
       )
 
-    assert_receive {:autonomous_gate_rejected, "orchestrator-r3", gate_pid, :ineligible_for_autonomous_dispatch},
-                   1_000
-
-    updated_state =
-      Orchestrator.handle_autonomous_gate_rejected_for_test(
-        updated_state,
-        initially_seen_as_eligible.id,
-        gate_pid,
-        :ineligible_for_autonomous_dispatch
-      )
-
     assert updated_state.gates == %{}
     assert updated_state.running == %{}
     assert updated_state.claimed == MapSet.new()
@@ -1239,7 +1224,7 @@ defmodule SymphonyElixir.CoreTest do
     refute_receive {:agent_runner_started, _}, 100
   end
 
-  test "Agent Eligible R3 issue reaches the harmless gate before rejection and side-effect checks" do
+  test "Agent Eligible R3 issue is rejected before any eligibility gate or side effect" do
     guarded_orchestrator_workflow!(max_concurrent_agents: 1)
     test_pid = self()
 
@@ -1263,17 +1248,6 @@ defmodule SymphonyElixir.CoreTest do
 
     updated_state =
       Orchestrator.choose_issues_for_test([issue], state, fn ["gate-r3"] -> {:ok, [issue]} end)
-
-    assert_receive {:autonomous_gate_rejected, "gate-r3", gate_pid, :ineligible_for_autonomous_dispatch},
-                   1_000
-
-    updated_state =
-      Orchestrator.handle_autonomous_gate_rejected_for_test(
-        updated_state,
-        issue.id,
-        gate_pid,
-        :ineligible_for_autonomous_dispatch
-      )
 
     assert updated_state.gates == %{}
     assert updated_state.running == %{}
@@ -1554,17 +1528,6 @@ defmodule SymphonyElixir.CoreTest do
             fn [^issue_id] -> {:ok, [issue]} end
           )
 
-        assert_receive {:autonomous_gate_rejected, ^issue_id, gate_pid, :ineligible_for_autonomous_dispatch},
-                       1_000
-
-        state =
-          Orchestrator.handle_autonomous_gate_rejected_for_test(
-            state,
-            issue_id,
-            gate_pid,
-            :ineligible_for_autonomous_dispatch
-          )
-
         assert state.gates == %{}
         assert state.running == %{}
         assert state.claimed == MapSet.new()
@@ -1594,16 +1557,6 @@ defmodule SymphonyElixir.CoreTest do
 
     issue_id = issue.id
     state = Orchestrator.choose_issues_for_test([issue, issue], state, fn [^issue_id] -> {:ok, [issue]} end)
-
-    assert_receive {:autonomous_gate_rejected, ^issue_id, gate_pid, :ineligible_for_autonomous_dispatch}, 1_000
-
-    state =
-      Orchestrator.handle_autonomous_gate_rejected_for_test(
-        state,
-        issue_id,
-        gate_pid,
-        :ineligible_for_autonomous_dispatch
-      )
 
     assert state.gates == %{}
     assert state.gates == %{}
@@ -2026,14 +1979,6 @@ defmodule SymphonyElixir.CoreTest do
     assert state.claimed == MapSet.new([unrelated_issue_id])
     assert state.retry_attempts == %{}
     assert Process.read_timer(timer_ref) == false
-
-    state =
-      Orchestrator.handle_autonomous_gate_rejected_for_test(
-        state,
-        issue.id,
-        gate_pid,
-        :ineligible_for_autonomous_dispatch
-      )
 
     assert state.claimed == MapSet.new([unrelated_issue_id])
 
