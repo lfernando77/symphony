@@ -230,7 +230,11 @@ defmodule SymphonyElixir.Config.Schema do
       field(:thread_sandbox, :string, default: "workspace-write")
       field(:turn_sandbox_policy, :map)
       field(:turn_timeout_ms, :integer, default: 3_600_000)
-      field(:read_timeout_ms, :integer, default: 5_000)
+      # App-server startup can legitimately exceed the short runtime read
+      # window on a cold macOS host while Codex initializes its caches and
+      # MCP services. Keep this bounded, but allow the initialize/thread
+      # handshake to complete without causing an autonomous retry.
+      field(:read_timeout_ms, :integer, default: 60_000)
       field(:stall_timeout_ms, :integer, default: 300_000)
     end
 
