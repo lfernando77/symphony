@@ -2207,6 +2207,37 @@ defmodule SymphonyElixir.CoreTest do
     assert updated_state.retry_attempts == %{}
   end
 
+  test "explicit terminal success completes without scheduling continuation" do
+    issue_id = "explicit-terminal-success"
+
+    state = %Orchestrator.State{
+      running: %{},
+      claimed: MapSet.new([issue_id]),
+      retry_attempts: %{}
+    }
+
+    running_entry = %{
+      pid: self(),
+      ref: make_ref(),
+      identifier: "NEM-TERMINAL",
+      issue: %Issue{id: issue_id, identifier: "NEM-TERMINAL", title: "Terminal work"},
+      started_at: DateTime.utc_now()
+    }
+
+    updated_state =
+      Orchestrator.handle_agent_down_for_test(
+        {:shutdown, :task_terminal_success},
+        state,
+        issue_id,
+        running_entry,
+        "session-terminal"
+      )
+
+    assert MapSet.member?(updated_state.completed, issue_id)
+    assert updated_state.retry_attempts == %{}
+    assert MapSet.member?(updated_state.claimed, issue_id)
+  end
+
   test "normal worker exit schedules active-state continuation retry" do
     issue_id = "issue-resume"
     ref = make_ref()
@@ -2787,7 +2818,7 @@ defmodule SymphonyElixir.CoreTest do
       }
 
       before = MapSet.new(File.ls!(workspace_root))
-      assert :ok = AgentRunner.run(issue)
+      assert {:ok, :task_terminal_success} = AgentRunner.run(issue)
       entries_after = MapSet.new(File.ls!(workspace_root))
 
       created =
@@ -2874,7 +2905,7 @@ defmodule SymphonyElixir.CoreTest do
 
       test_pid = self()
 
-      assert :ok =
+      assert {:ok, :task_terminal_success} =
                AgentRunner.run(
                  issue,
                  test_pid,
@@ -3066,7 +3097,9 @@ defmodule SymphonyElixir.CoreTest do
         labels: []
       }
 
-      assert :ok = AgentRunner.run(issue, nil, issue_state_fetcher: state_fetcher)
+      assert {:ok, :task_terminal_success} =
+               AgentRunner.run(issue, nil, issue_state_fetcher: state_fetcher)
+
       assert_receive {:issue_state_fetch, 1}
       assert_receive {:issue_state_fetch, 2}
 
@@ -3095,6 +3128,96 @@ defmodule SymphonyElixir.CoreTest do
       System.delete_env("SYMP_TEST_CODEx_TRACE")
       File.rm_rf(test_root)
     end
+  end
+
+  test "explicit task terminal success stops without continuation" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-agent-runner-terminal-success-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      codex_binary = Path.join(test_root, "fake-codex")
+      File.mkdir_p!(test_root)
+
+      File.write!(codex_binary, """
+      #!/bin/sh
+      count=0
+      while IFS= read -r line; do
+        count=$((count + 1))
+        case "$count" in
+          1) printf '%s\\n' '{"id":1,"result":{}}' ;;
+          2) printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-terminal"}}}' ;;
+          3) printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-terminal"}}}' ;;
+          4)
+            printf '%s\\n' '{"method":"codex/event/agent_message_content_delta","params":{"msg":{"content":"SYMPHONY_TASK_TERMINAL_SUCCESS"}}}'
+            printf '%s\\n' '{"method":"turn/completed"}'
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(codex_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} app-server",
+        max_turns: 2
+      )
+
+      issue = %Issue{
+        id: "issue-terminal-success",
+        identifier: "MT-249",
+        title: "Explicit terminal success",
+        description: "Complete bounded work",
+        state: "In Progress",
+        url: "https://example.org/issues/MT-249",
+        labels: []
+      }
+
+      fetcher = fn ["issue-terminal-success"] ->
+        flunk("explicit terminal success must not re-fetch issue state")
+      end
+
+      assert {:ok, :task_terminal_success} =
+               AgentRunner.run(issue, nil, issue_state_fetcher: fetcher)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "max-turn exhaustion blocks the worker without retry" do
+    issue_id = "issue-max-turns-blocked"
+
+    state = %Orchestrator.State{
+      running: %{},
+      claimed: MapSet.new([issue_id]),
+      retry_attempts: %{}
+    }
+
+    running_entry = %{
+      pid: self(),
+      ref: make_ref(),
+      identifier: "MT-250",
+      issue: %Issue{id: issue_id, identifier: "MT-250", title: "Bounded worker"},
+      started_at: DateTime.utc_now()
+    }
+
+    updated_state =
+      Orchestrator.handle_agent_down_for_test(
+        {:shutdown, {:non_retryable, {:max_turns_exhausted, %{turns: 2}}}},
+        state,
+        issue_id,
+        running_entry,
+        "session-max-turns"
+      )
+
+    assert Map.has_key?(updated_state.blocked, issue_id)
+    assert updated_state.retry_attempts == %{}
+    assert MapSet.member?(updated_state.claimed, issue_id)
   end
 
   test "agent runner stops continuing once agent.max_turns is reached" do
@@ -3184,7 +3307,8 @@ defmodule SymphonyElixir.CoreTest do
         labels: []
       }
 
-      assert :ok = AgentRunner.run(issue, nil, issue_state_fetcher: state_fetcher)
+      assert {:error, {:max_turns_exhausted, %{turns: 2}}} =
+               AgentRunner.run(issue, nil, issue_state_fetcher: state_fetcher)
 
       trace = File.read!(trace_file)
       assert length(String.split(trace, "RUN", trim: true)) == 1

@@ -9,6 +9,14 @@ defmodule SymphonyElixir.AgentRunner do
   alias SymphonyElixir.Tracker.{AutonomousEligibility, Issue}
 
   @type worker_host :: String.t() | nil
+  @terminal_success_marker "SYMPHONY_TASK_TERMINAL_SUCCESS"
+
+  @type terminal_outcome :: :task_terminal_success
+  @type max_turns_outcome :: {:max_turns_exhausted, %{required(:turns) => pos_integer()}}
+
+  @doc "The explicit final-response marker used to signal task-level completion."
+  @spec terminal_success_marker() :: String.t()
+  def terminal_success_marker, do: @terminal_success_marker
 
   @doc false
   @spec continue_with_issue_for_test(Issue.t(), ([String.t()] -> term())) ::
@@ -18,8 +26,11 @@ defmodule SymphonyElixir.AgentRunner do
     continue_with_issue?(issue, issue_state_fetcher)
   end
 
-  @spec run(map(), pid() | nil, keyword()) :: :ok | {:error, term()} | no_return()
+  @spec run(map(), pid() | nil, keyword()) ::
+          :ok | {:ok, terminal_outcome()} | {:error, term()} | no_return()
   def run(issue, codex_update_recipient \\ nil, opts \\ []) do
+    Process.delete(:symphony_task_terminal_success)
+    Process.delete(:symphony_task_terminal_success_buffer)
     notify_test_runner_observer(issue)
 
     # The orchestrator owns host retries so one worker lifetime never hops machines.
@@ -30,6 +41,9 @@ defmodule SymphonyElixir.AgentRunner do
     case run_on_worker_host(issue, codex_update_recipient, opts, worker_host) do
       :ok ->
         :ok
+
+      {:ok, :task_terminal_success} = result ->
+        result
 
       {:error, reason} ->
         case non_retryable_failure_reason(reason) do
@@ -103,6 +117,7 @@ defmodule SymphonyElixir.AgentRunner do
 
   defp non_retryable_failure?(:ineligible_for_autonomous_dispatch), do: true
   defp non_retryable_failure?({:eligibility_unconfirmed, _reason}), do: true
+  defp non_retryable_failure?({:max_turns_exhausted, _details}), do: true
   defp non_retryable_failure?(_reason), do: false
 
   defp non_retryable_failure_reason(reason) do
@@ -168,6 +183,10 @@ defmodule SymphonyElixir.AgentRunner do
 
   defp codex_message_handler(recipient, issue) do
     fn message ->
+      if terminal_success_message?(message) do
+        Process.put(:symphony_task_terminal_success, true)
+      end
+
       send_codex_update(recipient, issue, message)
     end
   end
@@ -212,45 +231,121 @@ defmodule SymphonyElixir.AgentRunner do
   defp do_run_codex_turns(app_session, workspace, issue, codex_update_recipient, opts, issue_state_fetcher, turn_number, max_turns) do
     prompt = build_turn_prompt(issue, opts, turn_number, max_turns)
 
-    with {:ok, turn_session} <-
-           AppServer.run_turn(
-             app_session,
-             prompt,
-             issue,
-             on_message: codex_message_handler(codex_update_recipient, issue)
-           ) do
-      Logger.info("Completed agent run for #{issue_context(issue)} session_id=#{turn_session[:session_id]} workspace=#{workspace} turn=#{turn_number}/#{max_turns}")
+    case AppServer.run_turn(
+           app_session,
+           prompt,
+           issue,
+           on_message: codex_message_handler(codex_update_recipient, issue)
+         ) do
+      {:ok, turn_session} ->
+        Logger.info("Completed agent run for #{issue_context(issue)} session_id=#{turn_session[:session_id]} workspace=#{workspace} turn=#{turn_number}/#{max_turns}")
 
-      case continue_with_issue?(issue, issue_state_fetcher) do
-        {:continue, refreshed_issue} when turn_number < max_turns ->
-          Logger.info("Continuing agent run for #{issue_context(refreshed_issue)} after normal turn completion turn=#{turn_number}/#{max_turns}")
+        handle_completed_turn(
+          app_session,
+          workspace,
+          issue,
+          codex_update_recipient,
+          opts,
+          issue_state_fetcher,
+          turn_number,
+          max_turns
+        )
 
-          do_run_codex_turns(
-            app_session,
-            workspace,
-            refreshed_issue,
-            codex_update_recipient,
-            opts,
-            issue_state_fetcher,
-            turn_number + 1,
-            max_turns
-          )
-
-        {:continue, refreshed_issue} ->
-          Logger.info("Reached agent.max_turns for #{issue_context(refreshed_issue)} with issue still active; returning control to orchestrator")
-
-          :ok
-
-        {:done, _refreshed_issue} ->
-          :ok
-
-        {:error, reason} ->
-          {:error, reason}
-      end
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  defp build_turn_prompt(issue, opts, 1, _max_turns), do: PromptBuilder.build_prompt(issue, opts)
+  defp handle_completed_turn(app_session, workspace, issue, recipient, opts, issue_state_fetcher, turn_number, max_turns) do
+    case Process.get(:symphony_task_terminal_success, false) do
+      true ->
+        Logger.info("Received explicit task terminal success for #{issue_context(issue)}")
+        {:ok, :task_terminal_success}
+
+      _ ->
+        continue_after_turn(
+          app_session,
+          workspace,
+          issue,
+          recipient,
+          opts,
+          issue_state_fetcher,
+          turn_number,
+          max_turns
+        )
+    end
+  end
+
+  defp continue_after_turn(app_session, workspace, issue, recipient, opts, issue_state_fetcher, turn_number, max_turns) do
+    case continue_with_issue?(issue, issue_state_fetcher) do
+      {:continue, refreshed_issue} when turn_number < max_turns ->
+        Logger.info("Continuing agent run for #{issue_context(refreshed_issue)} after normal turn completion turn=#{turn_number}/#{max_turns}")
+
+        do_run_codex_turns(
+          app_session,
+          workspace,
+          refreshed_issue,
+          recipient,
+          opts,
+          issue_state_fetcher,
+          turn_number + 1,
+          max_turns
+        )
+
+      {:continue, refreshed_issue} ->
+        Logger.warning("Reached agent.max_turns for #{issue_context(refreshed_issue)} with issue still active; stopping without continuation retry")
+        {:error, {:max_turns_exhausted, %{turns: max_turns}}}
+
+      {:done, _refreshed_issue} ->
+        {:ok, :task_terminal_success}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp terminal_success_message?(%{event: :notification, payload: %{"method" => method} = payload})
+       when method in ["codex/event/agent_message_content_delta", "codex/event/agent_message_delta", "item/agentMessage/delta"] do
+    buffer =
+      Process.get(:symphony_task_terminal_success_buffer, "") <>
+        terminal_success_fragment(payload)
+
+    buffer = String.slice(buffer, max(String.length(buffer) - 512, 0), 512)
+    Process.put(:symphony_task_terminal_success_buffer, buffer)
+
+    standalone_marker?(buffer)
+  end
+
+  defp terminal_success_message?(_message), do: false
+
+  defp terminal_success_fragment(payload) when is_map(payload) do
+    payload
+    |> Enum.flat_map(fn
+      {key, value} when key in ["content", "text", "delta"] and is_binary(value) -> [value]
+      {"method", _value} -> []
+      {_key, value} when is_map(value) -> [terminal_success_fragment(value)]
+      {_key, value} when is_list(value) -> Enum.map(value, &terminal_success_fragment_value/1)
+      _ -> []
+    end)
+    |> IO.iodata_to_binary()
+  end
+
+  defp terminal_success_fragment(_payload), do: ""
+
+  defp terminal_success_fragment_value(value) when is_map(value), do: terminal_success_fragment(value)
+  defp terminal_success_fragment_value(_value), do: ""
+
+  defp standalone_marker?(text) when is_binary(text) do
+    text
+    |> String.split("\n")
+    |> Enum.any?(&(String.trim(&1) == @terminal_success_marker))
+  end
+
+  defp standalone_marker?(_text), do: false
+
+  defp build_turn_prompt(issue, opts, 1, _max_turns) do
+    PromptBuilder.build_prompt(issue, opts) <> terminal_success_guidance()
+  end
 
   defp build_turn_prompt(_issue, _opts, turn_number, max_turns) do
     """
@@ -261,6 +356,15 @@ defmodule SymphonyElixir.AgentRunner do
     - Resume from the current workspace and workpad state instead of restarting from scratch.
     - The original task instructions and prior turn context are already present in this thread, so do not restate them before acting.
     - Focus on the remaining ticket work and do not end the turn while the issue stays active unless you are truly blocked.
+    """ <> terminal_success_guidance()
+  end
+
+  defp terminal_success_guidance do
+    """
+
+    Completion contract:
+    - Only after all bounded work is complete and no owner action remains, finish your final response with the exact standalone line `#{@terminal_success_marker}`.
+    - Do not emit that marker for partial work, continuation-needed work, blockers, or owner-action-required outcomes.
     """
   end
 

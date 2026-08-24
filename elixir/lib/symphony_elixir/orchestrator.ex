@@ -229,16 +229,27 @@ defmodule SymphonyElixir.Orchestrator do
 
         state = %{state | running: Map.delete(state.running, issue_id)}
 
-        if operator_interruption_reason?(reason) do
-          {:noreply,
-           block_issue_from_entry(
-             state,
-             issue_id,
-             running_entry,
-             operator_interruption_error(reason)
-           )}
-        else
-          {:noreply, release_issue_claim(state, issue_id)}
+        cond do
+          max_turns_exhausted_reason?(reason) ->
+            {:noreply,
+             block_issue_from_entry(
+               state,
+               issue_id,
+               running_entry,
+               max_turns_exhausted_error(reason)
+             )}
+
+          operator_interruption_reason?(reason) ->
+            {:noreply,
+             block_issue_from_entry(
+               state,
+               issue_id,
+               running_entry,
+               operator_interruption_error(reason)
+             )}
+
+          true ->
+            {:noreply, release_issue_claim(state, issue_id)}
         end
 
       _ ->
@@ -324,6 +335,28 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_agent_down(
+         {:shutdown, :task_terminal_success},
+         state,
+         issue_id,
+         _running_entry,
+         session_id
+       ) do
+    Logger.info("Agent task reached explicit terminal success for issue_id=#{issue_id} session_id=#{session_id}; no retry scheduled")
+    complete_issue(state, issue_id)
+  end
+
+  defp handle_agent_down(
+         {:shutdown, {:non_retryable, {:max_turns_exhausted, _details} = reason}},
+         state,
+         issue_id,
+         running_entry,
+         session_id
+       ) do
+    Logger.warning("Agent task exhausted its bounded turn budget for issue_id=#{issue_id} session_id=#{session_id}; blocking without retry reason=#{inspect(reason)}")
+    block_issue_from_entry(state, issue_id, running_entry, max_turns_exhausted_error(reason))
+  end
+
+  defp handle_agent_down(
          {:shutdown, {:non_retryable, reason}},
          state,
          issue_id,
@@ -349,6 +382,17 @@ defmodule SymphonyElixir.Orchestrator do
       retry_agent_down(state, issue_id, running_entry, session_id, reason)
     end
   end
+
+  defp max_turns_exhausted_reason?({:max_turns_exhausted, _details}), do: true
+  defp max_turns_exhausted_reason?(_reason), do: false
+
+  defp max_turns_exhausted_error({:max_turns_exhausted, %{turns: turns}}),
+    do: "agent.max_turns exhausted after #{turns} turns; owner reconciliation required"
+
+  defp max_turns_exhausted_error({:max_turns_exhausted, _details}),
+    do: "agent.max_turns exhausted; owner reconciliation required"
+
+  defp max_turns_exhausted_error(reason), do: "agent.max_turns exhausted: #{inspect(reason)}"
 
   defp block_input_required_agent_down(state, issue_id, running_entry, session_id, reason) do
     error = blocker_error(running_entry, "agent exited: #{inspect(reason)}")
@@ -1417,6 +1461,14 @@ defmodule SymphonyElixir.Orchestrator do
     |> exit_non_retryable_result()
   end
 
+  defp exit_non_retryable_result({:ok, :task_terminal_success}) do
+    exit({:shutdown, :task_terminal_success})
+  end
+
+  defp exit_non_retryable_result({:error, {:max_turns_exhausted, _details} = reason}) do
+    exit({:shutdown, {:non_retryable, reason}})
+  end
+
   defp exit_non_retryable_result({:error, reason}) do
     if non_retryable_agent_reason?(reason) do
       exit({:shutdown, {:non_retryable, reason}})
@@ -1431,6 +1483,7 @@ defmodule SymphonyElixir.Orchestrator do
   defp non_retryable_agent_reason?({:eligibility_unconfirmed, _reason}), do: true
   defp non_retryable_agent_reason?({:codex_authentication_failed, _reason}), do: true
   defp non_retryable_agent_reason?({:operator_interrupted, _reason}), do: true
+  defp non_retryable_agent_reason?({:max_turns_exhausted, _details}), do: true
   defp non_retryable_agent_reason?(_reason), do: false
 
   defp revalidate_issue_for_dispatch(%Issue{id: issue_id}, issue_fetcher, terminal_states)
