@@ -489,6 +489,45 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     refute issue.dispatchable
   end
 
+  test "linear normalization keeps valid R1 and R3 issues routable for the authoritative gate" do
+    base_issue = %{
+      "id" => "issue-routed",
+      "identifier" => "NEM-ROUTED",
+      "title" => "Guarded routing candidate",
+      "description" => "",
+      "priority" => 2,
+      "state" => %{"name" => "Ready"},
+      "project" => %{"slugId" => "725d5477b053"},
+      "team" => %{"id" => "f63d6703-f022-4a7b-951f-4ad88aa93714"},
+      "assignee" => %{"id" => "user-1"},
+      "labels" => %{"nodes" => [%{"name" => "Agent Eligible"}, %{"name" => "None"}]},
+      "inverseRelations" => %{"nodes" => []}
+    }
+
+    r1_issue =
+      base_issue
+      |> put_in(["labels", "nodes"], [
+        %{"name" => "Agent Eligible"},
+        %{"name" => "R1 — Low Risk"},
+        %{"name" => "None"}
+      ])
+      |> Client.normalize_issue_for_test("user-1")
+
+    r3_issue =
+      base_issue
+      |> put_in(["labels", "nodes"], [
+        %{"name" => "Agent Eligible"},
+        %{"name" => "R3 — Sensitive"},
+        %{"name" => "None"}
+      ])
+      |> Client.normalize_issue_for_test("user-1")
+
+    assert r1_issue.dispatchable
+    assert r3_issue.dispatchable
+    assert r1_issue.project_slug == "development-automation-725d5477b053"
+    assert r3_issue.project_slug == "development-automation-725d5477b053"
+  end
+
   test "linear client rejects malformed issues instead of returning invalid scheduler records" do
     assert Client.normalize_issue_for_test(
              %{

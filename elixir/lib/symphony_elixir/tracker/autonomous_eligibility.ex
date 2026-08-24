@@ -15,6 +15,26 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
 
   @type eligibility_error :: {:eligibility_unconfirmed, term()}
 
+  @doc """
+  Returns the canonical Linear project identity used by the guarded Nembra
+  scope. Linear may return the project's short `slugId` while configuration
+  uses the full Development Automation slug.
+
+  Unknown project identifiers are normalized but are not mapped to the
+  guarded project, so scope checks remain fail-closed.
+  """
+  @spec canonical_project_slug(term()) :: String.t() | nil
+  def canonical_project_slug(project_slug) when is_binary(project_slug) do
+    case normalize(project_slug) do
+      "725d5477b053" -> @development_automation_project
+      @development_automation_project -> @development_automation_project
+      normalized when normalized != "" -> normalized
+      _ -> nil
+    end
+  end
+
+  def canonical_project_slug(_project_slug), do: nil
+
   @spec enforced?(map()) :: boolean()
   def enforced?(tracker_settings) when is_map(tracker_settings) do
     normalize(Map.get(tracker_settings, :kind)) == "linear" and
@@ -178,10 +198,10 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   defp state_allowed?(_state, _active_states), do: false
 
   defp scope_allowed?(%Issue{project_slug: project_slug, team_id: team_id}, tracker_settings) do
-    configured_project = Map.get(tracker_settings, :project_slug)
+    configured_project = canonical_project_slug(Map.get(tracker_settings, :project_slug))
     configured_team = Map.get(tracker_settings, :team_id)
-    project_allowed? = is_binary(project_slug) and project_slug == configured_project
-    team_allowed? = is_binary(configured_team) and team_id == configured_team
+    project_allowed? = canonical_project_slug(project_slug) == configured_project and not is_nil(configured_project)
+    team_allowed? = team_id == @nembra_team_id and configured_team == @nembra_team_id
     project_allowed? and team_allowed?
   end
 

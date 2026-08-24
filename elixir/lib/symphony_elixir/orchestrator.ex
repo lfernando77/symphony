@@ -1389,13 +1389,14 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp revalidate_guarded_issue(issue_id, issue_fetcher, _terminal_states) do
-    case AutonomousEligibility.confirm_current(%Issue{id: issue_id}, Config.settings!().tracker, issue_fetcher) do
+  defp revalidate_guarded_issue(issue_id, issue_fetcher, terminal_states) do
+    case AutonomousEligibility.fetch_current(issue_id, issue_fetcher) do
       {:ok, %Issue{} = refreshed_issue} ->
-        {:ok, refreshed_issue}
-
-      {:error, :ineligible_for_autonomous_dispatch} ->
-        {:skip, :ineligible}
+        if retry_candidate_issue?(refreshed_issue, terminal_states) do
+          {:ok, refreshed_issue}
+        else
+          {:skip, refreshed_issue}
+        end
 
       {:error, reason} ->
         {:error, reason}

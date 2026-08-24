@@ -6,7 +6,7 @@ defmodule SymphonyElixir.AutonomousEligibilityTest do
   @tracker %{
     active_states: ["Ready"],
     project_slug: "development-automation-725d5477b053",
-    team_id: "team-nembra",
+    team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
     agent_eligible_label: "Agent Eligible",
     autonomous_risk_labels: ["R1 — Low Risk", "R2 — Bounded Development"],
     owner_gate_none_label: "None",
@@ -34,6 +34,17 @@ defmodule SymphonyElixir.AutonomousEligibilityTest do
     refute allowed?(%{base_issue() | project_slug: "other-project"})
     refute allowed?(%{base_issue() | team_id: "other-team"})
     refute AutonomousEligibility.allowed?(base_issue(), Map.delete(@tracker, :team_id))
+  end
+
+  test "canonicalizes the configured and Linear short Development Automation project identities" do
+    assert AutonomousEligibility.canonical_project_slug("development-automation-725d5477b053") ==
+             "development-automation-725d5477b053"
+
+    assert AutonomousEligibility.canonical_project_slug("725d5477b053") ==
+             "development-automation-725d5477b053"
+
+    assert allowed?(%{base_issue() | project_slug: "725d5477b053"})
+    refute allowed?(%{base_issue() | project_slug: "different-project"})
   end
 
   for risk_label <- ["R0 — Observation", "R3 — Sensitive", "R4 — Owner Only"] do
@@ -151,7 +162,7 @@ defmodule SymphonyElixir.AutonomousEligibilityTest do
       labels: ["Agent Eligible", "R2 — Bounded Development", "None"],
       blocked_by: [],
       project_slug: "development-automation-725d5477b053",
-      team_id: "team-nembra"
+      team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714"
     }
   end
 

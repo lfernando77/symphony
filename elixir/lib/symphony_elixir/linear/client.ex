@@ -491,7 +491,7 @@ defmodule SymphonyElixir.Linear.Client do
         branch_name: issue["branchName"],
         url: issue["url"],
         assignee_id: assignee_field(assignee, "id"),
-        project_slug: get_in(issue, ["project", "slugId"]),
+        project_slug: AutonomousEligibility.canonical_project_slug(get_in(issue, ["project", "slugId"])),
         team_id: get_in(issue, ["team", "id"]),
         blocked_by: blockers,
         labels: extract_labels(issue),
@@ -516,21 +516,25 @@ defmodule SymphonyElixir.Linear.Client do
   defp assignee_field(%{} = assignee, field) when is_binary(field), do: assignee[field]
   defp assignee_field(_assignee, _field), do: nil
 
-  defp dispatchable?(state_name, blockers, assignee, assignee_filter, labels, project, team) do
-    issue = %Issue{
-      state: state_name,
-      blocked_by: blockers,
-      labels: labels,
-      project_slug: project_field(project, "slugId"),
-      team_id: project_field(team, "id")
-    }
-
+  defp dispatchable?(state_name, blockers, assignee, assignee_filter, _labels, _project, _team) do
     assigned_to_worker?(assignee, assignee_filter) and
-      AutonomousEligibility.allowed?(issue, Config.settings!().tracker)
+      provider_routable?(state_name, blockers)
   end
 
-  defp project_field(%{} = project_or_team, field), do: project_or_team[field]
-  defp project_field(_project_or_team, _field), do: nil
+  defp provider_routable?(state_name, blockers) when is_binary(state_name) and is_list(blockers) do
+    present_string?(state_name) and
+      Enum.all?(blockers, &terminal_blocker?/1)
+  end
+
+  defp provider_routable?(_state_name, _blockers), do: false
+
+  defp terminal_blocker?(%{state: state}) when is_binary(state) do
+    normalized_state = String.downcase(String.trim(state))
+
+    normalized_state in Enum.map(Config.settings!().tracker.terminal_states, &String.downcase(String.trim(&1)))
+  end
+
+  defp terminal_blocker?(_blocker), do: false
 
   defp assigned_to_worker?(_assignee, nil), do: true
 
