@@ -226,7 +226,20 @@ defmodule SymphonyElixir.Orchestrator do
         state = record_session_completion_totals(state, running_entry)
         stop_running_task(agent_pid, Map.get(running_entry, :ref), state.task_supervisor)
         notify_dashboard()
-        {:noreply, release_issue_claim(%{state | running: Map.delete(state.running, issue_id)}, issue_id)}
+
+        state = %{state | running: Map.delete(state.running, issue_id)}
+
+        if operator_interruption_reason?(reason) do
+          {:noreply,
+           block_issue_from_entry(
+             state,
+             issue_id,
+             running_entry,
+             operator_interruption_error(reason)
+           )}
+        else
+          {:noreply, release_issue_claim(state, issue_id)}
+        end
 
       _ ->
         {:noreply, state}
@@ -310,13 +323,23 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp handle_agent_down({:shutdown, {:non_retryable, reason}}, state, issue_id, _running_entry, session_id) do
+  defp handle_agent_down(
+         {:shutdown, {:non_retryable, reason}},
+         state,
+         issue_id,
+         running_entry,
+         session_id
+       ) do
     Logger.warning(
       "Agent task ended with a non-retryable eligibility result for issue_id=#{issue_id} " <>
         "session_id=#{session_id}: #{inspect(reason)}"
     )
 
-    release_issue_claim(state, issue_id)
+    if operator_interruption_reason?(reason) do
+      block_issue_from_entry(state, issue_id, running_entry, operator_interruption_error(reason))
+    else
+      release_issue_claim(state, issue_id)
+    end
   end
 
   defp handle_agent_down(reason, state, issue_id, running_entry, session_id) do
@@ -926,13 +949,31 @@ defmodule SymphonyElixir.Orchestrator do
   defp last_activity_timestamp(_running_entry), do: nil
 
   defp input_required_blocker?(running_entry) when is_map(running_entry) do
-    Map.get(running_entry, :last_codex_event) in [:turn_input_required, :approval_required] or
+    Map.get(running_entry, :last_codex_event) in [:turn_input_required, :approval_required, :turn_cancelled] or
       not is_nil(input_required_completion_outcome(Map.get(running_entry, :completion))) or
       codex_message_method(Map.get(running_entry, :last_codex_message)) ==
         "mcpServer/elicitation/request"
   end
 
   defp input_required_blocker?(_running_entry), do: false
+
+  defp operator_interruption_reason?({:operator_interrupted, _reason}), do: true
+  defp operator_interruption_reason?(_reason), do: false
+
+  defp operator_interruption_error({:operator_interrupted, {:turn_cancelled, _reason}}),
+    do: "codex turn cancelled by operator"
+
+  defp operator_interruption_error({:operator_interrupted, {:turn_input_required, _payload}}),
+    do: "codex turn requires operator input"
+
+  defp operator_interruption_error({:operator_interrupted, {:approval_required, _payload}}),
+    do: "codex turn requires approval"
+
+  defp operator_interruption_error({:operator_interrupted, reason}),
+    do: "codex turn stopped for operator action: #{inspect(reason)}"
+
+  defp operator_interruption_error(reason),
+    do: "codex turn stopped for operator action: #{inspect(reason)}"
 
   defp input_required_completion_outcome(completion) when is_map(completion) do
     outcome = Map.get(completion, :outcome) || Map.get(completion, "outcome")
@@ -967,6 +1008,7 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp codex_event_blocker_error(:turn_input_required), do: "codex turn requires operator input"
   defp codex_event_blocker_error(:approval_required), do: "codex turn requires approval"
+  defp codex_event_blocker_error(:turn_cancelled), do: "codex turn cancelled by operator"
   defp codex_event_blocker_error(_event), do: nil
 
   defp completion_blocker_error(completion) do
@@ -1388,6 +1430,7 @@ defmodule SymphonyElixir.Orchestrator do
   defp non_retryable_agent_reason?(:ineligible_for_autonomous_dispatch), do: true
   defp non_retryable_agent_reason?({:eligibility_unconfirmed, _reason}), do: true
   defp non_retryable_agent_reason?({:codex_authentication_failed, _reason}), do: true
+  defp non_retryable_agent_reason?({:operator_interrupted, _reason}), do: true
   defp non_retryable_agent_reason?(_reason), do: false
 
   defp revalidate_issue_for_dispatch(%Issue{id: issue_id}, issue_fetcher, terminal_states)

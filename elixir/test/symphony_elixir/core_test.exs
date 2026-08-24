@@ -3636,6 +3636,83 @@ defmodule SymphonyElixir.CoreTest do
     assert Task.Supervisor.children(task_supervisor_name) == []
   end
 
+  test "real AgentRunner operator cancellation blocks without retry" do
+    test_pid = self()
+    test_root = Path.join(System.tmp_dir!(), "symphony-real-operator-cancel-#{System.unique_integer([:positive])}")
+    codex_binary = Path.join(test_root, "fake-codex-cancelled")
+    issue = guarded_integration_issue("real-operator-cancel", "R1 — Low Risk")
+    previous_client = Application.get_env(:symphony_elixir, :linear_client_module)
+    previous_fetcher = Application.get_env(:symphony_elixir, :core_test_linear_fetcher)
+    previous_observer = Application.get_env(:symphony_elixir, :agent_runner_observer)
+
+    on_exit(fn ->
+      restore_app_env(:linear_client_module, previous_client)
+      restore_app_env(:core_test_linear_fetcher, previous_fetcher)
+      restore_app_env(:agent_runner_observer, previous_observer)
+      File.rm_rf(test_root)
+    end)
+
+    File.mkdir_p!(test_root)
+
+    File.write!(codex_binary, """
+    #!/bin/sh
+    count=0
+    while IFS= read -r line; do
+      count=$((count + 1))
+      case "$count" in
+        1) printf '%s\\n' '{"id":1,"result":{}}' ;;
+        2) printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-cancelled"}}}' ;;
+        3) printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-cancelled"}}}' ;;
+        4) printf '%s\\n' '{"method":"turn/cancelled","params":null}' ; exit 0 ;;
+      esac
+    done
+    """)
+
+    File.chmod!(codex_binary, 0o755)
+    guarded_orchestrator_workflow!(workspace_root: test_root, codex_command: codex_binary, max_turns: 1)
+    Application.put_env(:symphony_elixir, :linear_client_module, SymphonyElixir.CoreTest.FakeLinearClient)
+
+    Application.put_env(:symphony_elixir, :core_test_linear_fetcher, fn
+      :states, _states -> {:ok, [issue]}
+      :ids, _ids -> {:ok, [issue]}
+    end)
+
+    Application.put_env(:symphony_elixir, :agent_runner_observer, fn observed_issue ->
+      send(test_pid, {:real_operator_cancel_agent_runner, observed_issue.id})
+    end)
+
+    {orchestrator_pid, task_supervisor_name} =
+      start_real_orchestrator!(agent_non_retryable_recipient: self())
+
+    send(orchestrator_pid, :run_poll_cycle)
+    assert_receive {:real_operator_cancel_agent_runner, "real-operator-cancel"}, 1_000
+
+    assert_receive {
+                     :agent_non_retryable,
+                     "real-operator-cancel",
+                     _agent_pid,
+                     {:operator_interrupted, {:turn_cancelled, nil}}
+                   },
+                   1_000
+
+    state =
+      eventually_value(fn ->
+        state = :sys.get_state(orchestrator_pid)
+
+        if state.running == %{} and state.gates == %{} and
+             Map.has_key?(state.blocked, issue.id) and state.retry_attempts == %{} do
+          state
+        end
+      end)
+
+    assert is_struct(state, Orchestrator.State)
+    assert state.blocked[issue.id].error == "codex turn cancelled by operator"
+    assert MapSet.member?(state.claimed, issue.id)
+    assert Task.Supervisor.children(task_supervisor_name) == []
+    Process.sleep(100)
+    assert state.retry_attempts == %{}
+  end
+
   test "real retry gate is created, rejects gate-time R3, and releases capacity" do
     test_pid = self()
     test_root = Path.join(System.tmp_dir!(), "symphony-real-retry-capacity-#{System.unique_integer([:positive])}")

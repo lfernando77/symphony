@@ -108,10 +108,16 @@ defmodule SymphonyElixir.AgentRunner do
   defp non_retryable_failure_reason(reason) do
     cond do
       non_retryable_failure?(reason) -> {:ok, reason}
+      operator_interruption?(reason) -> {:ok, {:operator_interrupted, reason}}
       codex_authentication_failure?(reason) -> {:ok, {:codex_authentication_failed, reason}}
       true -> :error
     end
   end
+
+  defp operator_interruption?({:turn_cancelled, _reason}), do: true
+  defp operator_interruption?({:turn_input_required, _payload}), do: true
+  defp operator_interruption?({:approval_required, _payload}), do: true
+  defp operator_interruption?(_reason), do: false
 
   defp codex_authentication_failure?({:turn_failed, %{"error" => error}})
        when is_map(error) do
