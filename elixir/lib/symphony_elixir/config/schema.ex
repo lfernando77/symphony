@@ -47,15 +47,33 @@ defmodule SymphonyElixir.Config.Schema do
 
     @primary_key false
 
+    @default_agent_eligible_label "Agent Eligible"
+    @default_autonomous_risk_labels ["R1 — Low Risk", "R2 — Bounded Development"]
+    @default_owner_authorized_label "Owner Authorized"
+    @default_owner_gate_none_label "None"
+    @default_owner_gate_blocking_labels [
+      "needs-owner",
+      "Owner Review",
+      "Owner Staging Approval",
+      "Owner Production",
+      "Owner Destructive Action"
+    ]
+
     embedded_schema do
       field(:kind, :string)
       field(:endpoint, :string)
       field(:api_key, :string)
       field(:project_slug, :string)
+      field(:team_id, :string)
       field(:assignee, :string)
       field(:provider, :map, default: %{})
       field(:secret_environment_names, {:array, :string}, default: [])
       field(:required_labels, {:array, :string}, default: [])
+      field(:agent_eligible_label, :string, default: @default_agent_eligible_label)
+      field(:autonomous_risk_labels, {:array, :string}, default: @default_autonomous_risk_labels)
+      field(:owner_authorized_label, :string, default: @default_owner_authorized_label)
+      field(:owner_gate_none_label, :string, default: @default_owner_gate_none_label)
+      field(:owner_gate_blocking_labels, {:array, :string}, default: @default_owner_gate_blocking_labels)
       field(:active_states, {:array, :string})
       field(:terminal_states, {:array, :string})
     end
@@ -70,9 +88,15 @@ defmodule SymphonyElixir.Config.Schema do
           :endpoint,
           :api_key,
           :project_slug,
+          :team_id,
           :assignee,
           :provider,
           :required_labels,
+          :agent_eligible_label,
+          :autonomous_risk_labels,
+          :owner_authorized_label,
+          :owner_gate_none_label,
+          :owner_gate_blocking_labels,
           :active_states,
           :terminal_states
         ],
@@ -83,7 +107,24 @@ defmodule SymphonyElixir.Config.Schema do
         |> Enum.map(&(String.trim(&1) |> String.downcase()))
         |> Enum.uniq()
       end)
+      |> update_change(:autonomous_risk_labels, &normalize_labels/1)
+      |> update_change(:owner_gate_blocking_labels, &normalize_labels/1)
+      |> update_change(:agent_eligible_label, &normalize_label/1)
+      |> update_change(:owner_authorized_label, &normalize_label/1)
+      |> update_change(:owner_gate_none_label, &normalize_label/1)
     end
+
+    defp normalize_labels(labels) when is_list(labels) do
+      labels
+      |> Enum.map(&normalize_label/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+    end
+
+    defp normalize_labels(labels), do: labels
+
+    defp normalize_label(label) when is_binary(label), do: label |> String.trim() |> String.downcase()
+    defp normalize_label(label), do: label
   end
 
   defmodule Polling do
@@ -193,7 +234,11 @@ defmodule SymphonyElixir.Config.Schema do
       field(:thread_sandbox, :string, default: "workspace-write")
       field(:turn_sandbox_policy, :map)
       field(:turn_timeout_ms, :integer, default: 3_600_000)
-      field(:read_timeout_ms, :integer, default: 5_000)
+      # App-server startup can legitimately exceed the short runtime read
+      # window on a cold macOS host while Codex initializes its caches and
+      # MCP services. Keep this bounded, but allow the initialize/thread
+      # handshake to complete without causing an autonomous retry.
+      field(:read_timeout_ms, :integer, default: 60_000)
       field(:stall_timeout_ms, :integer, default: 300_000)
     end
 
@@ -334,9 +379,15 @@ defmodule SymphonyElixir.Config.Schema do
   @spec resolve_runtime_turn_sandbox_policy(%__MODULE__{}, Path.t() | nil, keyword()) ::
           {:ok, map()} | {:error, term()}
   def resolve_runtime_turn_sandbox_policy(settings, workspace \\ nil, opts \\ []) do
+    with {:ok, policy} <- base_runtime_turn_sandbox_policy(settings, workspace, opts) do
+      maybe_add_runtime_maintenance_root(policy, opts)
+    end
+  end
+
+  defp base_runtime_turn_sandbox_policy(settings, workspace, opts) do
     case settings.codex.turn_sandbox_policy do
-      %{} = policy ->
-        {:ok, policy}
+      %{} = configured_policy ->
+        {:ok, configured_policy}
 
       _ ->
         workspace
@@ -442,6 +493,7 @@ defmodule SymphonyElixir.Config.Schema do
       | endpoint: Map.get(provider, "endpoint", settings.tracker.endpoint),
         api_key: api_key,
         project_slug: Map.get(provider, "project_slug", settings.tracker.project_slug),
+        team_id: Map.get(provider, "team_id", settings.tracker.team_id),
         assignee: assignee,
         provider: provider,
         secret_environment_names: Enum.uniq(secret_environment_names),
@@ -591,6 +643,37 @@ defmodule SymphonyElixir.Config.Schema do
 
   defp default_runtime_turn_sandbox_policy(workspace_root, _opts) do
     {:error, {:unsafe_turn_sandbox_policy, {:invalid_workspace_root, workspace_root}}}
+  end
+
+  defp maybe_add_runtime_maintenance_root(policy, opts)
+       when is_map(policy) and is_list(opts) do
+    if Keyword.get(opts, :runtime_maintenance_authorized, false) and
+         not Keyword.get(opts, :remote, false) do
+      runtime_root = Path.expand("~/Library/Application Support/Nembra/Symphony")
+
+      with {:ok, canonical_runtime_root} <- PathSafety.canonicalize(runtime_root),
+           {:ok, writable_roots} <- writable_roots(policy) do
+        {:ok, Map.put(policy, "writableRoots", Enum.uniq(writable_roots ++ [canonical_runtime_root]))}
+      end
+    else
+      {:ok, policy}
+    end
+  end
+
+  defp maybe_add_runtime_maintenance_root(_policy, _opts),
+    do: {:error, {:unsafe_turn_sandbox_policy, :malformed_policy}}
+
+  defp writable_roots(policy) do
+    case Map.fetch(policy, "writableRoots") do
+      :error ->
+        {:ok, []}
+
+      {:ok, roots} when is_list(roots) ->
+        if Enum.all?(roots, &is_binary/1), do: {:ok, roots}, else: {:error, {:unsafe_turn_sandbox_policy, :malformed_writable_roots}}
+
+      {:ok, _roots} ->
+        {:error, {:unsafe_turn_sandbox_policy, :malformed_writable_roots}}
+    end
   end
 
   defp default_workspace_root(workspace, _fallback) when is_binary(workspace) and workspace != "",

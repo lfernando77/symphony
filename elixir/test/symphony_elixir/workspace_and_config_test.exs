@@ -489,6 +489,45 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     refute issue.dispatchable
   end
 
+  test "linear normalization keeps valid R1 and R3 issues routable for the authoritative gate" do
+    base_issue = %{
+      "id" => "issue-routed",
+      "identifier" => "NEM-ROUTED",
+      "title" => "Guarded routing candidate",
+      "description" => "",
+      "priority" => 2,
+      "state" => %{"name" => "Ready"},
+      "project" => %{"slugId" => "725d5477b053"},
+      "team" => %{"id" => "f63d6703-f022-4a7b-951f-4ad88aa93714"},
+      "assignee" => %{"id" => "user-1"},
+      "labels" => %{"nodes" => [%{"name" => "Agent Eligible"}, %{"name" => "None"}]},
+      "inverseRelations" => %{"nodes" => []}
+    }
+
+    r1_issue =
+      base_issue
+      |> put_in(["labels", "nodes"], [
+        %{"name" => "Agent Eligible"},
+        %{"name" => "R1 — Low Risk"},
+        %{"name" => "None"}
+      ])
+      |> Client.normalize_issue_for_test("user-1")
+
+    r3_issue =
+      base_issue
+      |> put_in(["labels", "nodes"], [
+        %{"name" => "Agent Eligible"},
+        %{"name" => "R3 — Sensitive"},
+        %{"name" => "None"}
+      ])
+      |> Client.normalize_issue_for_test("user-1")
+
+    assert r1_issue.dispatchable
+    assert r3_issue.dispatchable
+    assert r1_issue.project_slug == "development-automation-725d5477b053"
+    assert r3_issue.project_slug == "development-automation-725d5477b053"
+  end
+
   test "linear client rejects malformed issues instead of returning invalid scheduler records" do
     assert Client.normalize_issue_for_test(
              %{
@@ -1039,7 +1078,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
            }
 
     assert config.codex.turn_timeout_ms == 3_600_000
-    assert config.codex.read_timeout_ms == 5_000
+    assert config.codex.read_timeout_ms == 60_000
     assert config.codex.stall_timeout_ms == 300_000
 
     write_workflow_file!(Workflow.workflow_file_path(),
@@ -1528,6 +1567,32 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     after
       File.rm_rf(test_root)
     end
+  end
+
+  test "owner-authorized runtime policy adds only the durable Symphony root" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      codex_turn_sandbox_policy: %{
+        type: "workspaceWrite",
+        writableRoots: ["relative/path"],
+        networkAccess: true
+      }
+    )
+
+    assert {:ok, policy} =
+             Schema.resolve_runtime_turn_sandbox_policy(
+               Config.settings!(),
+               "/tmp/issue-workspace",
+               runtime_maintenance_authorized: true
+             )
+
+    assert policy["type"] == "workspaceWrite"
+    assert policy["networkAccess"] == true
+
+    assert policy["writableRoots"] ==
+             [
+               "relative/path",
+               Path.expand("~/Library/Application Support/Nembra/Symphony")
+             ]
   end
 
   test "path safety returns errors for invalid path segments" do

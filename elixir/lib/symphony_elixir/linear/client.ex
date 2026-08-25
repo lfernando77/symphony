@@ -5,7 +5,7 @@ defmodule SymphonyElixir.Linear.Client do
 
   require Logger
   alias SymphonyElixir.Config
-  alias SymphonyElixir.Tracker.Issue
+  alias SymphonyElixir.Tracker.{AutonomousEligibility, Issue}
 
   @issue_page_size 50
   @max_error_body_log_bytes 1_000
@@ -24,6 +24,12 @@ defmodule SymphonyElixir.Linear.Client do
         }
         branchName
         url
+        project {
+          slugId
+        }
+        team {
+          id
+        }
         assignee {
           id
         }
@@ -69,6 +75,12 @@ defmodule SymphonyElixir.Linear.Client do
         }
         branchName
         url
+        project {
+          slugId
+        }
+        team {
+          id
+        }
         assignee {
           id
         }
@@ -479,9 +491,20 @@ defmodule SymphonyElixir.Linear.Client do
         branch_name: issue["branchName"],
         url: issue["url"],
         assignee_id: assignee_field(assignee, "id"),
+        project_slug: AutonomousEligibility.canonical_project_slug(get_in(issue, ["project", "slugId"])),
+        team_id: get_in(issue, ["team", "id"]),
         blocked_by: blockers,
         labels: extract_labels(issue),
-        dispatchable: dispatchable?(state_name, blockers, assignee, assignee_filter),
+        dispatchable:
+          dispatchable?(
+            state_name,
+            blockers,
+            assignee,
+            assignee_filter,
+            extract_labels(issue),
+            issue["project"],
+            issue["team"]
+          ),
         created_at: parse_datetime(issue["createdAt"]),
         updated_at: parse_datetime(issue["updatedAt"])
       }
@@ -493,39 +516,25 @@ defmodule SymphonyElixir.Linear.Client do
   defp assignee_field(%{} = assignee, field) when is_binary(field), do: assignee[field]
   defp assignee_field(_assignee, _field), do: nil
 
-  defp dispatchable?(state_name, blockers, assignee, assignee_filter) do
+  defp dispatchable?(state_name, blockers, assignee, assignee_filter, _labels, _project, _team) do
     assigned_to_worker?(assignee, assignee_filter) and
-      not blocked_before_dispatch?(state_name, blockers)
+      provider_routable?(state_name, blockers)
   end
 
-  defp blocked_before_dispatch?(state_name, blockers)
-       when is_binary(state_name) and is_list(blockers) do
-    normalize_state_name(state_name) == "todo" and
-      Enum.any?(blockers, fn
-        %{state: blocker_state} when is_binary(blocker_state) ->
-          not terminal_state?(blocker_state)
-
-        _ ->
-          true
-      end)
+  defp provider_routable?(state_name, blockers) when is_binary(state_name) and is_list(blockers) do
+    present_string?(state_name) and
+      Enum.all?(blockers, &terminal_blocker?/1)
   end
 
-  defp blocked_before_dispatch?(_state_name, _blockers), do: false
+  defp provider_routable?(_state_name, _blockers), do: false
 
-  defp terminal_state?(state_name) when is_binary(state_name) do
-    terminal_states =
-      Config.settings!().tracker.terminal_states
-      |> Enum.map(&normalize_state_name/1)
-      |> MapSet.new()
+  defp terminal_blocker?(%{state: state}) when is_binary(state) do
+    normalized_state = String.downcase(String.trim(state))
 
-    MapSet.member?(terminal_states, normalize_state_name(state_name))
+    normalized_state in Enum.map(Config.settings!().tracker.terminal_states, &String.downcase(String.trim(&1)))
   end
 
-  defp normalize_state_name(state_name) when is_binary(state_name) do
-    state_name
-    |> String.trim()
-    |> String.downcase()
-  end
+  defp terminal_blocker?(_blocker), do: false
 
   defp assigned_to_worker?(_assignee, nil), do: true
 

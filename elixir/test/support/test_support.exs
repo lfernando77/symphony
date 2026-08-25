@@ -95,8 +95,20 @@ defmodule SymphonyElixir.TestSupport do
           tracker_endpoint: "https://api.linear.app/graphql",
           tracker_api_token: "token",
           tracker_project_slug: "project",
+          tracker_team_id: nil,
           tracker_assignee: nil,
           tracker_required_labels: [],
+          tracker_agent_eligible_label: "Agent Eligible",
+          tracker_autonomous_risk_labels: ["R1 — Low Risk", "R2 — Bounded Development"],
+          tracker_owner_authorized_label: "Owner Authorized",
+          tracker_owner_gate_none_label: "None",
+          tracker_owner_gate_blocking_labels: [
+            "needs-owner",
+            "Owner Review",
+            "Owner Staging Approval",
+            "Owner Production",
+            "Owner Destructive Action"
+          ],
           tracker_active_states: ["Todo", "In Progress"],
           tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"],
           poll_interval_ms: 30_000,
@@ -112,7 +124,7 @@ defmodule SymphonyElixir.TestSupport do
           codex_thread_sandbox: "workspace-write",
           codex_turn_sandbox_policy: nil,
           codex_turn_timeout_ms: 3_600_000,
-          codex_read_timeout_ms: 5_000,
+          codex_read_timeout_ms: 60_000,
           codex_stall_timeout_ms: 300_000,
           hook_after_create: nil,
           hook_before_run: nil,
@@ -133,8 +145,14 @@ defmodule SymphonyElixir.TestSupport do
     tracker_endpoint = Keyword.get(config, :tracker_endpoint)
     tracker_api_token = Keyword.get(config, :tracker_api_token)
     tracker_project_slug = Keyword.get(config, :tracker_project_slug)
+    tracker_team_id = Keyword.get(config, :tracker_team_id)
     tracker_assignee = Keyword.get(config, :tracker_assignee)
     tracker_required_labels = Keyword.get(config, :tracker_required_labels)
+    tracker_agent_eligible_label = Keyword.get(config, :tracker_agent_eligible_label)
+    tracker_autonomous_risk_labels = Keyword.get(config, :tracker_autonomous_risk_labels)
+    tracker_owner_authorized_label = Keyword.get(config, :tracker_owner_authorized_label)
+    tracker_owner_gate_none_label = Keyword.get(config, :tracker_owner_gate_none_label)
+    tracker_owner_gate_blocking_labels = Keyword.get(config, :tracker_owner_gate_blocking_labels)
     tracker_active_states = Keyword.get(config, :tracker_active_states)
     tracker_terminal_states = Keyword.get(config, :tracker_terminal_states)
     poll_interval_ms = Keyword.get(config, :poll_interval_ms)
@@ -172,8 +190,14 @@ defmodule SymphonyElixir.TestSupport do
         "  endpoint: #{yaml_value(tracker_endpoint)}",
         "  api_key: #{yaml_value(tracker_api_token)}",
         "  project_slug: #{yaml_value(tracker_project_slug)}",
+        "  team_id: #{yaml_value(tracker_team_id)}",
         "  assignee: #{yaml_value(tracker_assignee)}",
         "  required_labels: #{yaml_value(tracker_required_labels)}",
+        "  agent_eligible_label: #{yaml_value(tracker_agent_eligible_label)}",
+        "  autonomous_risk_labels: #{yaml_value(tracker_autonomous_risk_labels)}",
+        "  owner_authorized_label: #{yaml_value(tracker_owner_authorized_label)}",
+        "  owner_gate_none_label: #{yaml_value(tracker_owner_gate_none_label)}",
+        "  owner_gate_blocking_labels: #{yaml_value(tracker_owner_gate_blocking_labels)}",
         "  active_states: #{yaml_value(tracker_active_states)}",
         "  terminal_states: #{yaml_value(tracker_terminal_states)}",
         "polling:",
