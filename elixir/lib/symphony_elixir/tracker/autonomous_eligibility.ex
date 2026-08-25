@@ -193,6 +193,26 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
 
   def allowed?(_issue, _tracker_settings), do: false
 
+  @doc """
+  Returns whether an otherwise dispatchable issue has the narrowly-scoped
+  owner authorization required to edit Symphony's own runtime.
+
+  Runtime maintenance is intentionally a separate capability from ordinary
+  autonomous dispatch. It requires the guarded Nembra contract, an explicit
+  owner-authorized R3/R4 signal, and description text that names the
+  Symphony control-plane/runtime change. Ambiguous or incomplete descriptions
+  fail closed.
+  """
+  @spec runtime_maintenance_authorized?(Issue.t(), map()) :: boolean()
+  def runtime_maintenance_authorized?(%Issue{} = issue, tracker_settings)
+      when is_map(tracker_settings) do
+    allowed?(issue, tracker_settings) and
+      owner_authorized_high_risk?(issue.labels, tracker_settings) and
+      explicit_runtime_scope?(issue.description)
+  end
+
+  def runtime_maintenance_authorized?(_issue, _tracker_settings), do: false
+
   defp state_allowed?(state, active_states) when is_binary(state) and is_list(active_states) do
     normalize(state) == "ready" and "ready" in Enum.map(active_states, &normalize/1)
   end
@@ -245,6 +265,59 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   end
 
   defp risk_authorization_clear?(_labels, _tracker_settings), do: false
+
+  defp owner_authorized_high_risk?(labels, tracker_settings) when is_list(labels) do
+    risk_labels = Enum.filter(labels, &risk_label?/1)
+
+    case risk_labels do
+      [risk_label] ->
+        Regex.match?(~r/^r[34](?:\s|[-—]|$)/u, normalize(risk_label)) and
+          owner_authorized?(labels, tracker_settings)
+
+      _ ->
+        false
+    end
+  end
+
+  defp owner_authorized_high_risk?(_labels, _tracker_settings), do: false
+
+  defp explicit_runtime_scope?(description) when is_binary(description) do
+    normalized = description |> String.downcase() |> String.replace("—", "-")
+
+    owner_authorization_named? =
+      String.contains?(normalized, "owner") and
+        String.contains?(normalized, "authoriz")
+
+    control_plane_named? =
+      String.contains?(normalized, "control-plane") or
+        String.contains?(normalized, "control plane")
+
+    symphony_runtime_named? =
+      String.contains?(normalized, "symphony") and
+        (String.contains?(normalized, "runtime") or
+           String.contains?(normalized, "orchestration"))
+
+    bounded_runtime_scope_named? =
+      Enum.any?(
+        [
+          "runtime infrastructure",
+          "runtime/config/source/launchagent/workflow",
+          "launchagent",
+          "workflow.md",
+          "max_concurrent_agents",
+          "orchestration runtime"
+        ],
+        &String.contains?(normalized, &1)
+      )
+
+    bounded_action_named? =
+      Regex.match?(~r/\b(change|modify|update|enable|raise|replace|install|configure|bootstrap)\b/u, normalized)
+
+    owner_authorization_named? and control_plane_named? and symphony_runtime_named? and
+      bounded_runtime_scope_named? and bounded_action_named?
+  end
+
+  defp explicit_runtime_scope?(_description), do: false
 
   defp risk_label?(label) when is_binary(label) do
     Regex.match?(~r/^r[0-4](?:\s|[-—]|$)/u, normalize(label))

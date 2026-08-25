@@ -117,6 +117,7 @@ defmodule SymphonyElixir.AgentRunner do
 
   defp non_retryable_failure?(:ineligible_for_autonomous_dispatch), do: true
   defp non_retryable_failure?({:eligibility_unconfirmed, _reason}), do: true
+  defp non_retryable_failure?(:runtime_maintenance_authorization_lost), do: true
   defp non_retryable_failure?({:max_turns_exhausted, _details}), do: true
   defp non_retryable_failure?(_reason), do: false
 
@@ -219,7 +220,15 @@ defmodule SymphonyElixir.AgentRunner do
     max_turns = Keyword.get(opts, :max_turns, Config.settings!().agent.max_turns)
     issue_state_fetcher = Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issues_by_ids/1)
 
-    with {:ok, session} <- AppServer.start_session(workspace, worker_host: worker_host) do
+    runtime_maintenance_authorized =
+      AutonomousEligibility.runtime_maintenance_authorized?(issue, Config.settings!().tracker)
+
+    with {:ok, session} <-
+           AppServer.start_session(
+             workspace,
+             worker_host: worker_host,
+             runtime_maintenance_authorized: runtime_maintenance_authorized
+           ) do
       try do
         do_run_codex_turns(session, workspace, issue, codex_update_recipient, opts, issue_state_fetcher, 1, max_turns)
       after
@@ -395,12 +404,22 @@ defmodule SymphonyElixir.AgentRunner do
     end
   end
 
-  defp continuation_result(_issue, %Issue{} = refreshed_issue) do
-    if active_issue_state?(refreshed_issue.state) and issue_routable?(refreshed_issue) do
-      {:continue, refreshed_issue}
-    else
-      {:done, refreshed_issue}
+  defp continuation_result(%Issue{} = issue, %Issue{} = refreshed_issue) do
+    cond do
+      runtime_maintenance_authorized?(issue) and
+          not runtime_maintenance_authorized?(refreshed_issue) ->
+        {:error, :runtime_maintenance_authorization_lost}
+
+      active_issue_state?(refreshed_issue.state) and issue_routable?(refreshed_issue) ->
+        {:continue, refreshed_issue}
+
+      true ->
+        {:done, refreshed_issue}
     end
+  end
+
+  defp runtime_maintenance_authorized?(%Issue{} = issue) do
+    AutonomousEligibility.runtime_maintenance_authorized?(issue, Config.settings!().tracker)
   end
 
   defp active_issue_state?(state_name) when is_binary(state_name) do

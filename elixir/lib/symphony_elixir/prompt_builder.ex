@@ -4,6 +4,7 @@ defmodule SymphonyElixir.PromptBuilder do
   """
 
   alias SymphonyElixir.{Config, Workflow}
+  alias SymphonyElixir.Tracker.AutonomousEligibility
 
   @render_opts [strict_variables: true, strict_filters: true]
 
@@ -14,15 +15,44 @@ defmodule SymphonyElixir.PromptBuilder do
       |> prompt_template!()
       |> parse_template!()
 
-    template
-    |> Solid.render!(
-      %{
-        "attempt" => Keyword.get(opts, :attempt),
-        "issue" => issue |> Map.from_struct() |> to_solid_map()
-      },
-      @render_opts
-    )
-    |> IO.iodata_to_binary()
+    rendered_prompt =
+      template
+      |> Solid.render!(
+        %{
+          "attempt" => Keyword.get(opts, :attempt),
+          "issue" => issue |> Map.from_struct() |> to_solid_map()
+        },
+        @render_opts
+      )
+      |> IO.iodata_to_binary()
+
+    if runtime_maintenance_authorized?(issue) do
+      rendered_prompt <> runtime_maintenance_guidance()
+    else
+      rendered_prompt
+    end
+  end
+
+  defp runtime_maintenance_authorized?(issue) do
+    case Config.settings() do
+      {:ok, settings} ->
+        AutonomousEligibility.runtime_maintenance_authorized?(issue, settings.tracker)
+
+      _ ->
+        false
+    end
+  end
+
+  defp runtime_maintenance_guidance do
+    """
+
+    Owner-authorized Symphony control-plane exception:
+    - This issue explicitly authorizes a bounded Symphony runtime/control-plane change.
+    - You may edit only the exact runtime/config/source/LaunchAgent/WORKFLOW scope named by this issue.
+    - Preserve all existing safety restrictions, approval_policy=never, max_turns, receipts, terminal-success handling, and protected-PR rules.
+    - Do not change concurrency unless this issue explicitly names that concurrency change as its bounded objective.
+    - Do not merge, deploy, or touch Production, staging, databases, migrations, Auth0, IAM, secrets, Cloudflare, DNS, tester access, PR #167, or unrelated files.
+    """
   end
 
   defp prompt_template!({:ok, %{prompt_template: prompt}}), do: default_prompt(prompt)

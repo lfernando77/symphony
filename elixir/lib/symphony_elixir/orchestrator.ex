@@ -1481,6 +1481,7 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp non_retryable_agent_reason?(:ineligible_for_autonomous_dispatch), do: true
   defp non_retryable_agent_reason?({:eligibility_unconfirmed, _reason}), do: true
+  defp non_retryable_agent_reason?(:runtime_maintenance_authorization_lost), do: true
   defp non_retryable_agent_reason?({:codex_authentication_failed, _reason}), do: true
   defp non_retryable_agent_reason?({:operator_interrupted, _reason}), do: true
   defp non_retryable_agent_reason?({:max_turns_exhausted, _details}), do: true

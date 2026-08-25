@@ -62,6 +62,40 @@ defmodule SymphonyElixir.AutonomousEligibilityTest do
            )
   end
 
+  test "authorizes only an explicit owner-authorized Symphony runtime objective" do
+    issue = %{
+      base_issue()
+      | labels: ["Agent Eligible", "R3 — Sensitive", "Owner Authorized"],
+        description: "Owner explicitly authorized this bounded Symphony control-plane runtime infrastructure change."
+    }
+
+    assert AutonomousEligibility.runtime_maintenance_authorized?(issue, @tracker)
+
+    refute AutonomousEligibility.runtime_maintenance_authorized?(
+             %{
+               issue
+               | description: "Owner authorized a product API change; do not edit runtime infrastructure."
+             },
+             @tracker
+           )
+
+    refute AutonomousEligibility.runtime_maintenance_authorized?(
+             %{
+               issue
+               | labels: ["Agent Eligible", "R2 — Bounded Development", "None"]
+             },
+             @tracker
+           )
+  end
+
+  test "runtime maintenance fails closed for missing, malformed, or ambiguous descriptions" do
+    issue = %{base_issue() | labels: ["Agent Eligible", "R4 — Owner Only", "Owner Authorized"]}
+
+    for description <- [nil, "", "Owner authorized a Symphony change", 123] do
+      refute AutonomousEligibility.runtime_maintenance_authorized?(%{issue | description: description}, @tracker)
+    end
+  end
+
   test "canonicalizes the configured and Linear short Development Automation project identities" do
     assert AutonomousEligibility.canonical_project_slug("development-automation-725d5477b053") ==
              "development-automation-725d5477b053"

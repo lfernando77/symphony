@@ -1569,6 +1569,32 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     end
   end
 
+  test "owner-authorized runtime policy adds only the durable Symphony root" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      codex_turn_sandbox_policy: %{
+        type: "workspaceWrite",
+        writableRoots: ["relative/path"],
+        networkAccess: true
+      }
+    )
+
+    assert {:ok, policy} =
+             Schema.resolve_runtime_turn_sandbox_policy(
+               Config.settings!(),
+               "/tmp/issue-workspace",
+               runtime_maintenance_authorized: true
+             )
+
+    assert policy["type"] == "workspaceWrite"
+    assert policy["networkAccess"] == true
+
+    assert policy["writableRoots"] ==
+             [
+               "relative/path",
+               Path.expand("~/Library/Application Support/Nembra/Symphony")
+             ]
+  end
+
   test "path safety returns errors for invalid path segments" do
     invalid_segment = String.duplicate("a", 300)
     path = Path.join(System.tmp_dir!(), invalid_segment)

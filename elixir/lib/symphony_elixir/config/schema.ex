@@ -379,9 +379,15 @@ defmodule SymphonyElixir.Config.Schema do
   @spec resolve_runtime_turn_sandbox_policy(%__MODULE__{}, Path.t() | nil, keyword()) ::
           {:ok, map()} | {:error, term()}
   def resolve_runtime_turn_sandbox_policy(settings, workspace \\ nil, opts \\ []) do
+    with {:ok, policy} <- base_runtime_turn_sandbox_policy(settings, workspace, opts) do
+      maybe_add_runtime_maintenance_root(policy, opts)
+    end
+  end
+
+  defp base_runtime_turn_sandbox_policy(settings, workspace, opts) do
     case settings.codex.turn_sandbox_policy do
-      %{} = policy ->
-        {:ok, policy}
+      %{} = configured_policy ->
+        {:ok, configured_policy}
 
       _ ->
         workspace
@@ -637,6 +643,37 @@ defmodule SymphonyElixir.Config.Schema do
 
   defp default_runtime_turn_sandbox_policy(workspace_root, _opts) do
     {:error, {:unsafe_turn_sandbox_policy, {:invalid_workspace_root, workspace_root}}}
+  end
+
+  defp maybe_add_runtime_maintenance_root(policy, opts)
+       when is_map(policy) and is_list(opts) do
+    if Keyword.get(opts, :runtime_maintenance_authorized, false) and
+         not Keyword.get(opts, :remote, false) do
+      runtime_root = Path.expand("~/Library/Application Support/Nembra/Symphony")
+
+      with {:ok, canonical_runtime_root} <- PathSafety.canonicalize(runtime_root),
+           {:ok, writable_roots} <- writable_roots(policy) do
+        {:ok, Map.put(policy, "writableRoots", Enum.uniq(writable_roots ++ [canonical_runtime_root]))}
+      end
+    else
+      {:ok, policy}
+    end
+  end
+
+  defp maybe_add_runtime_maintenance_root(_policy, _opts),
+    do: {:error, {:unsafe_turn_sandbox_policy, :malformed_policy}}
+
+  defp writable_roots(policy) do
+    case Map.fetch(policy, "writableRoots") do
+      :error ->
+        {:ok, []}
+
+      {:ok, roots} when is_list(roots) ->
+        if Enum.all?(roots, &is_binary/1), do: {:ok, roots}, else: {:error, {:unsafe_turn_sandbox_policy, :malformed_writable_roots}}
+
+      {:ok, _roots} ->
+        {:error, {:unsafe_turn_sandbox_policy, :malformed_writable_roots}}
+    end
   end
 
   defp default_workspace_root(workspace, _fallback) when is_binary(workspace) and workspace != "",

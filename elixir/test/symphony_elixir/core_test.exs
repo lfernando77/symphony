@@ -2211,6 +2211,23 @@ defmodule SymphonyElixir.CoreTest do
              end)
   end
 
+  test "guarded runtime continuation stops when owner-authorized scope is removed" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+
+    issue = %{
+      guarded_integration_issue("continuation-runtime", "R3 — Sensitive")
+      | labels: ["Agent Eligible", "R3 — Sensitive", "Owner Authorized"],
+        description: "Owner explicitly authorized this bounded Symphony control-plane runtime infrastructure change."
+    }
+
+    refreshed_issue = %{issue | description: "Owner authorized a product-only change."}
+
+    assert {:error, :runtime_maintenance_authorization_lost} =
+             AgentRunner.continue_with_issue_for_test(issue, fn ["continuation-runtime"] ->
+               {:ok, [refreshed_issue]}
+             end)
+  end
+
   test "non-retryable eligibility shutdown never schedules normal continuation" do
     issue_id = "non-retryable-shutdown"
 
@@ -2575,6 +2592,52 @@ defmodule SymphonyElixir.CoreTest do
     assert prompt =~ "Ticket S-1 Refactor backend request path"
     assert prompt =~ "labels=backend"
     assert prompt =~ "attempt=3"
+  end
+
+  test "prompt builder keeps runtime controls prohibited for ordinary product work" do
+    write_workflow_file!(Workflow.workflow_file_path(), prompt: "Ordinary bounded product task.")
+
+    issue = %Issue{
+      id: "ordinary-1",
+      identifier: "NEM-ORDINARY",
+      title: "Product change",
+      description: "Update the product API.",
+      state: "Ready",
+      labels: ["Agent Eligible", "R2 — Bounded Development", "None"],
+      blocked_by: [],
+      project_slug: "development-automation-725d5477b053",
+      team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
+      dispatchable: true
+    }
+
+    refute PromptBuilder.build_prompt(issue) =~ "Owner-authorized Symphony control-plane exception"
+  end
+
+  test "prompt builder grants only the explicit owner-authorized runtime exception" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_project_slug: "development-automation-725d5477b053",
+      tracker_team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
+      tracker_required_labels: ["Agent Eligible"],
+      tracker_active_states: ["Ready"],
+      prompt: "Bounded control-plane task."
+    )
+
+    issue = %Issue{
+      id: "runtime-1",
+      identifier: "NEM-RUNTIME",
+      title: "Owner-authorized Symphony runtime change",
+      description: "Owner explicitly authorized this bounded Symphony control-plane runtime infrastructure change.",
+      state: "Ready",
+      labels: ["Agent Eligible", "R3 — Sensitive", "Owner Authorized"],
+      blocked_by: [],
+      project_slug: "development-automation-725d5477b053",
+      team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
+      dispatchable: true
+    }
+
+    prompt = PromptBuilder.build_prompt(issue)
+    assert prompt =~ "Owner-authorized Symphony control-plane exception"
+    assert prompt =~ "exact runtime/config/source/LaunchAgent/WORKFLOW scope"
   end
 
   test "prompt builder renders issue datetime fields without crashing" do
