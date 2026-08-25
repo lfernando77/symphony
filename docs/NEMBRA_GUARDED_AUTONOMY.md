@@ -46,9 +46,12 @@ agent:
 
 The workflow keeps `agent.max_concurrent_agents: 1`, isolated workspace
 creation, normal GitHub branch/PR flow, and no merge or deployment authority.
-R0, R3, and R4 are never autonomous dispatch candidates. Removing
-`Agent Eligible`, changing the risk/owner labels, adding a blocker, or moving
-the issue out of `Ready` causes dispatch revalidation to skip it.
+R0 is never an autonomous dispatch candidate. R3/R4 product work remains
+non-dispatchable unless it carries `Owner Authorized`; even then, a runtime
+control-plane exception is granted only when the issue description explicitly
+authorizes a bounded Symphony runtime/config/source/LaunchAgent/WORKFLOW change.
+Removing `Agent Eligible`, changing the risk/owner labels, adding a blocker, or
+moving the issue out of `Ready` causes dispatch revalidation to skip it.
 
 ## Execution-boundary contract
 
@@ -74,8 +77,10 @@ guarantee is not possible. The enforceable contract is narrower and explicit:
   retry. Non-autonomous tracker work is unaffected by this bounded stop rule.
 
 Malformed responses, non-issue values, ambiguous risk labels, missing owner-gate
-`None`, owner-gated issues, blockers, out-of-scope issues, and R0/R3/R4 labels
-all fail closed at the gate and runner boundaries.
+`None`, owner-gated issues, blockers, out-of-scope issues, R0 labels, and
+unauthorized or ambiguously-scoped R3/R4 issues all fail closed at the gate and
+runner boundaries. An authorized runtime exception is revalidated between turns
+and terminates non-retryably if its explicit scope is lost.
 
 ## Rollback
 
