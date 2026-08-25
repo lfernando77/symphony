@@ -100,6 +100,7 @@ defmodule SymphonyElixir.TestSupport do
           tracker_required_labels: [],
           tracker_agent_eligible_label: "Agent Eligible",
           tracker_autonomous_risk_labels: ["R1 — Low Risk", "R2 — Bounded Development"],
+          tracker_owner_authorized_label: "Owner Authorized",
           tracker_owner_gate_none_label: "None",
           tracker_owner_gate_blocking_labels: [
             "needs-owner",
@@ -149,6 +150,7 @@ defmodule SymphonyElixir.TestSupport do
     tracker_required_labels = Keyword.get(config, :tracker_required_labels)
     tracker_agent_eligible_label = Keyword.get(config, :tracker_agent_eligible_label)
     tracker_autonomous_risk_labels = Keyword.get(config, :tracker_autonomous_risk_labels)
+    tracker_owner_authorized_label = Keyword.get(config, :tracker_owner_authorized_label)
     tracker_owner_gate_none_label = Keyword.get(config, :tracker_owner_gate_none_label)
     tracker_owner_gate_blocking_labels = Keyword.get(config, :tracker_owner_gate_blocking_labels)
     tracker_active_states = Keyword.get(config, :tracker_active_states)
@@ -193,6 +195,7 @@ defmodule SymphonyElixir.TestSupport do
         "  required_labels: #{yaml_value(tracker_required_labels)}",
         "  agent_eligible_label: #{yaml_value(tracker_agent_eligible_label)}",
         "  autonomous_risk_labels: #{yaml_value(tracker_autonomous_risk_labels)}",
+        "  owner_authorized_label: #{yaml_value(tracker_owner_authorized_label)}",
         "  owner_gate_none_label: #{yaml_value(tracker_owner_gate_none_label)}",
         "  owner_gate_blocking_labels: #{yaml_value(tracker_owner_gate_blocking_labels)}",
         "  active_states: #{yaml_value(tracker_active_states)}",

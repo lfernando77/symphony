@@ -3,9 +3,12 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   Fail-closed eligibility policy for guarded autonomous development dispatch.
 
   The policy is deliberately explicit: an issue must opt in with `Agent
-  Eligible`, carry exactly one permitted R1/R2 risk label, carry the `None`
-  owner-gate label without another owner-gate marker, be Ready/in scope, and
-  have no unresolved blockers.
+  Eligible`, carry exactly one risk label, satisfy the owner authorization
+  rule for that risk, be Ready/in scope, and have no unresolved blockers.
+
+  R1/R2 retain the normal `None` owner-gate requirement. R3/R4 require the
+  explicit `Owner Authorized` control-plane label; that label is never
+  synthesized by Symphony and may coexist with historical owner-gate labels.
   """
 
   alias SymphonyElixir.Tracker.Issue
@@ -176,8 +179,7 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
         with true <- state_allowed?(issue.state, Map.get(tracker_settings, :active_states)),
              true <- scope_allowed?(issue, tracker_settings),
              true <- label_present?(issue.labels, Map.get(tracker_settings, :agent_eligible_label)),
-             true <- permitted_risk?(issue.labels, Map.get(tracker_settings, :autonomous_risk_labels)),
-             true <- owner_gate_clear?(issue.labels, tracker_settings),
+             true <- risk_authorization_clear?(issue.labels, tracker_settings),
              true <- unblocked?(issue.blocked_by, Map.get(tracker_settings, :terminal_states)) do
           true
         else
@@ -218,13 +220,31 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
 
   defp label_configured?(_labels), do: false
 
-  defp permitted_risk?(labels, allowed_labels)
-       when is_list(labels) and is_list(allowed_labels) do
+  defp risk_authorization_clear?(labels, tracker_settings) when is_list(labels) and is_map(tracker_settings) do
     risk_labels = Enum.filter(labels, &risk_label?/1)
-    length(risk_labels) == 1 and normalize(hd(risk_labels)) in Enum.map(allowed_labels, &normalize/1)
+
+    case risk_labels do
+      [risk_label] ->
+        normalized_risk = normalize(risk_label)
+        autonomous_risks = Map.get(tracker_settings, :autonomous_risk_labels)
+
+        cond do
+          is_list(autonomous_risks) and normalized_risk in Enum.map(autonomous_risks, &normalize/1) ->
+            owner_gate_clear?(labels, tracker_settings)
+
+          Regex.match?(~r/^r[34](?:\s|[-—]|$)/u, normalized_risk) ->
+            owner_authorized?(labels, tracker_settings)
+
+          true ->
+            false
+        end
+
+      _ ->
+        false
+    end
   end
 
-  defp permitted_risk?(_labels, _allowed_labels), do: false
+  defp risk_authorization_clear?(_labels, _tracker_settings), do: false
 
   defp risk_label?(label) when is_binary(label) do
     Regex.match?(~r/^r[0-4](?:\s|[-—]|$)/u, normalize(label))
@@ -245,6 +265,12 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
   end
 
   defp owner_gate_clear?(_labels, _tracker_settings), do: false
+
+  defp owner_authorized?(labels, tracker_settings) when is_list(labels) and is_map(tracker_settings) do
+    label_present?(labels, Map.get(tracker_settings, :owner_authorized_label))
+  end
+
+  defp owner_authorized?(_labels, _tracker_settings), do: false
 
   defp unblocked?(blockers, terminal_states) when is_list(blockers) and is_list(terminal_states) do
     Enum.all?(blockers, fn

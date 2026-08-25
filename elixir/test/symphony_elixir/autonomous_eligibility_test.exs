@@ -9,6 +9,7 @@ defmodule SymphonyElixir.AutonomousEligibilityTest do
     team_id: "f63d6703-f022-4a7b-951f-4ad88aa93714",
     agent_eligible_label: "Agent Eligible",
     autonomous_risk_labels: ["R1 — Low Risk", "R2 — Bounded Development"],
+    owner_authorized_label: "Owner Authorized",
     owner_gate_none_label: "None",
     owner_gate_blocking_labels: [
       "needs-owner",
@@ -34,6 +35,15 @@ defmodule SymphonyElixir.AutonomousEligibilityTest do
     refute allowed?(%{base_issue() | project_slug: "other-project"})
     refute allowed?(%{base_issue() | team_id: "other-team"})
     refute AutonomousEligibility.allowed?(base_issue(), Map.delete(@tracker, :team_id))
+  end
+
+  for risk_label <- ["R3 — Sensitive", "R4 — Owner Only"] do
+    test "allows #{risk_label} only with explicit Owner Authorized" do
+      issue = %{base_issue() | labels: ["Agent Eligible", unquote(risk_label), "Owner Authorized", "Owner Review"]}
+
+      assert allowed?(issue)
+      refute allowed?(%{issue | labels: List.delete(issue.labels, "Owner Authorized")})
+    end
   end
 
   test "canonicalizes the configured and Linear short Development Automation project identities" do

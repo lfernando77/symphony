@@ -49,6 +49,7 @@ defmodule SymphonyElixir.Config.Schema do
 
     @default_agent_eligible_label "Agent Eligible"
     @default_autonomous_risk_labels ["R1 — Low Risk", "R2 — Bounded Development"]
+    @default_owner_authorized_label "Owner Authorized"
     @default_owner_gate_none_label "None"
     @default_owner_gate_blocking_labels [
       "needs-owner",
@@ -70,6 +71,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:required_labels, {:array, :string}, default: [])
       field(:agent_eligible_label, :string, default: @default_agent_eligible_label)
       field(:autonomous_risk_labels, {:array, :string}, default: @default_autonomous_risk_labels)
+      field(:owner_authorized_label, :string, default: @default_owner_authorized_label)
       field(:owner_gate_none_label, :string, default: @default_owner_gate_none_label)
       field(:owner_gate_blocking_labels, {:array, :string}, default: @default_owner_gate_blocking_labels)
       field(:active_states, {:array, :string})
@@ -92,6 +94,7 @@ defmodule SymphonyElixir.Config.Schema do
           :required_labels,
           :agent_eligible_label,
           :autonomous_risk_labels,
+          :owner_authorized_label,
           :owner_gate_none_label,
           :owner_gate_blocking_labels,
           :active_states,
@@ -107,6 +110,7 @@ defmodule SymphonyElixir.Config.Schema do
       |> update_change(:autonomous_risk_labels, &normalize_labels/1)
       |> update_change(:owner_gate_blocking_labels, &normalize_labels/1)
       |> update_change(:agent_eligible_label, &normalize_label/1)
+      |> update_change(:owner_authorized_label, &normalize_label/1)
       |> update_change(:owner_gate_none_label, &normalize_label/1)
     end
 

@@ -1257,6 +1257,40 @@ defmodule SymphonyElixir.CoreTest do
     refute_receive {:agent_runner_started, _}, 100
   end
 
+  test "owner-authorized R3 reaches exactly one guarded dispatch gate" do
+    guarded_orchestrator_workflow!(max_concurrent_agents: 1)
+
+    issue = %{
+      guarded_integration_issue("authorized-r3", "R3 — Sensitive")
+      | labels: ["Agent Eligible", "R3 — Sensitive", "Owner Authorized", "Owner Review"]
+    }
+
+    {:ok, task_supervisor} = Task.Supervisor.start_link()
+
+    state = %Orchestrator.State{
+      task_supervisor: task_supervisor,
+      max_concurrent_agents: 1,
+      running: %{},
+      claimed: MapSet.new(),
+      blocked: %{},
+      retry_attempts: %{}
+    }
+
+    updated_state =
+      Orchestrator.choose_issues_for_test(
+        [issue],
+        state,
+        fn ["authorized-r3"] -> {:ok, [issue]} end
+      )
+
+    assert map_size(updated_state.gates) == 1
+    assert Map.has_key?(updated_state.gates, issue.id)
+    assert updated_state.running == %{}
+    assert updated_state.retry_attempts == %{}
+
+    Task.Supervisor.terminate_child(task_supervisor, updated_state.gates[issue.id].pid)
+  end
+
   test "gate revalidation rejects an R1 issue changed to R3 before AgentRunner" do
     guarded_orchestrator_workflow!(max_concurrent_agents: 1)
     test_pid = self()
