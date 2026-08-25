@@ -229,11 +229,11 @@ defmodule SymphonyElixir.Tracker.AutonomousEligibility do
         autonomous_risks = Map.get(tracker_settings, :autonomous_risk_labels)
 
         cond do
-          is_list(autonomous_risks) and normalized_risk in Enum.map(autonomous_risks, &normalize/1) ->
-            owner_gate_clear?(labels, tracker_settings)
-
           Regex.match?(~r/^r[34](?:\s|[-—]|$)/u, normalized_risk) ->
             owner_authorized?(labels, tracker_settings)
+
+          is_list(autonomous_risks) and normalized_risk in Enum.map(autonomous_risks, &normalize/1) ->
+            owner_gate_clear?(labels, tracker_settings)
 
           true ->
             false

@@ -46,6 +46,22 @@ defmodule SymphonyElixir.AutonomousEligibilityTest do
     end
   end
 
+  test "never downgrades R3/R4 to the normal owner-gate path" do
+    tracker = %{@tracker | autonomous_risk_labels: ["R1 — Low Risk", "R3 — Sensitive"]}
+
+    issue = %{
+      base_issue()
+      | labels: ["Agent Eligible", "R3 — Sensitive", "None"]
+    }
+
+    refute AutonomousEligibility.allowed?(issue, tracker)
+
+    assert AutonomousEligibility.allowed?(
+             %{issue | labels: issue.labels ++ ["Owner Authorized"]},
+             tracker
+           )
+  end
+
   test "canonicalizes the configured and Linear short Development Automation project identities" do
     assert AutonomousEligibility.canonical_project_slug("development-automation-725d5477b053") ==
              "development-automation-725d5477b053"
